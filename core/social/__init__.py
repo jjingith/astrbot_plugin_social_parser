@@ -71,7 +71,7 @@ class SocialYtdlpMixin:
         # 由 main.py 的 _refresh_config() 填充；此处给一个安全的默认值。
         self.ig_use_ytdlp = True
         logger.info(
-            f"[social_parser] v4.0.4 插件已加载 | FFmpeg 路径:"
+            f"[social_parser] v4.1.0 插件已加载 | FFmpeg 路径:"
             f" {self.ffmpeg_exe or '未找到'} | 代理: {self.proxy_url or '未启用'}"
             f" | IG-yt-dlp免Cookie: {self.ig_use_ytdlp}"
         )

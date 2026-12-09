@@ -1,6 +1,6 @@
 # 更新日志
 
-## 未发布
+## v4.1.0
 
 - 修复 YouTube 解析失败：不再硬编码 `player_client: ["android"]`，改为跟随配置面板的
   「请求客户端」（默认交给 yt-dlp 自动选择）；默认客户端遇到 `Requested format is not available`
@@ -11,6 +11,10 @@
 - 新增 ArtStation 作品解析：支持 `/artwork/<id>` 与 `/projects/<id>`，走官方 `projects/<id>.json` 接口（需完整浏览器请求头绕过 Cloudflare），发送作品图片；作品内嵌的 YouTube / Vimeo 视频会交给 yt-dlp 下载，图片与视频会一并发送。限制级 / 私密作品可在 `cookies/artstation/cookies.txt` 放置登录 Cookie。
 - 图片下载为 `i.pximg.net` 补上必需的 `Referer: https://www.pixiv.net/`，否则原图返回 403。
 - 修复 Pixiv 图片发送超时（NapCat `sendMsg` retcode 1200）：Pixiv 原图常为数 MB，`Image` 组件会被 aiocqhttp 转成 base64 再经 WebSocket 发给 NapCat，容易触发 QQNT 回调超时。现在 Pixiv 图片改用 `File` 组件直接发送本地原文件，不做任何压缩或降质。
+- Instagram 新增 yt-dlp 免 Cookie 直连作为第一优先通道，公开内容无需登录态即可抓取；失败后再回退第三方中转与官方 Cookie。新增配置 `instagram_settings.use_ytdlp`。
+- X 带 `possibly_sensitive` 标记的图文 / 视频在发送前统一上下翻转，并修复 syndication 返回残缺数据时敏感标记被丢弃的问题。
+- 视频下载兜底：Instagram DASH 纯视频流会合并独立音轨；检测到下载结果无音轨时自动用 yt-dlp 分轨合并重下，避免发出无声视频。
+- README 与插件元数据同步补全 Pixiv / ArtStation 等新平台描述。
 
 ## v4.0.3
 
