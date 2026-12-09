@@ -188,6 +188,12 @@
                 "hint": "Instagram 对匿名请求一律返回 login_required，官方通道必须带登录态。若你有可用的第三方解析 / 中转服务，把地址填在这里，插件会在尝试 cookies 之前优先走它。地址中可用 {url}（完整帖子链接）或 {code}（帖子短码）作为占位符，例如 https://your-service/api?url={url}。留空表示不使用。",
                 "type": "string",
                 "default": ""
+            },
+            "use_ytdlp": {
+                "description": "yt-dlp 免 Cookie 直连（推荐开启）",
+                "hint": "开启后，Instagram 解析将优先使用 yt-dlp 的 Instagram 专用提取器以无登录态（免 Cookie）直连抓取公开内容，避免被服务端注销的死 Cookie 污染导致公开帖也解析失败。仅当公开内容抓不到时，才回退到「第三方中转」与「官方 Cookie」通道。关闭则跳过 yt-dlp，直接走中转 / Cookie。",
+                "type": "bool",
+                "default": true
             }
         }
     },

@@ -1,6 +1,7 @@
-﻿"""本项目自有的 yt-dlp 解析逻辑（X/YouTube/Instagram/TikTok/微博），以 Mixin 形式并入 link_resolver 架构。"""
+﻿"""本项目自有的解析逻辑（X/YouTube/Instagram/TikTok/微博/Pixiv），以 Mixin 形式并入 link_resolver 架构。"""
 
 import asyncio
+import html
 import json
 import math
 import os
@@ -9,8 +10,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zipfile
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
 import urllib3
@@ -18,7 +20,9 @@ from yt_dlp import YoutubeDL
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
-from astrbot.api.message_components import Image, Video
+from astrbot.api.message_components import File, Image, Video
+
+from ..common.media_flip import flip_media_vertical_sync
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -35,6 +39,8 @@ class SocialYtdlpMixin:
             r"instagram\.com|"
             r"weibo\.com|weibo\.cn|t\.cn|"
             r"tiktok\.com|"
+            r"artstation\.com|"
+            r"pixiv\.net|pixiv\.me|"
             r"douyin\.com|iesdouyin\.com"
             r")",
             re.IGNORECASE,
@@ -61,9 +67,13 @@ class SocialYtdlpMixin:
         self._sp_configured_cookies = {}
         # Instagram 可选第三方解析中转地址，由 main.py 的 _refresh_config() 填充。
         self.ig_mirror_url = ""
+        # 是否启用 yt-dlp 免 Cookie 直连（Instagram 解析第一优先入口），
+        # 由 main.py 的 _refresh_config() 填充；此处给一个安全的默认值。
+        self.ig_use_ytdlp = True
         logger.info(
-            f"[social_parser] v4.0.3 插件已加载 | FFmpeg 路径:"
+            f"[social_parser] v4.0.4 插件已加载 | FFmpeg 路径:"
             f" {self.ffmpeg_exe or '未找到'} | 代理: {self.proxy_url or '未启用'}"
+            f" | IG-yt-dlp免Cookie: {self.ig_use_ytdlp}"
         )
 
     def _detect_ffmpeg(self) -> str:
@@ -80,6 +90,19 @@ class SocialYtdlpMixin:
             if os.path.exists(p):
                 return p
         return "ffmpeg"
+
+    @staticmethod
+    def _sp_yt_extractor_args(client: str | None = None) -> dict:
+        """构造 YouTube 的 extractor_args。
+
+        ``default`` / 空值表示不指定 player_client，由 yt-dlp 按当前站点情况
+        自动挑选可用客户端。2026-12 起 Android 客户端对部分视频不再返回
+        可用格式，硬编码它会导致 ``Requested format is not available``。
+        """
+        value = str(client or "default").strip()
+        if not value or value == "default":
+            return {}
+        return {"youtube": {"player_client": [value]}}
 
     def _sp_resolve_cookie_path(self, platform: str) -> str:
         """解析该平台要使用的 Cookie 文件路径。
@@ -156,6 +179,12 @@ class SocialYtdlpMixin:
             elif "weibo.com" in url_lower or "weibo.cn" in url_lower:
                 platform = "weibo"
                 platform_name = "新浪微博"
+            elif "pixiv.net" in url_lower or "pixiv.me" in url_lower:
+                platform = "pixiv"
+                platform_name = "Pixiv"
+            elif "artstation.com" in url_lower:
+                platform = "artstation"
+                platform_name = "ArtStation"
 
             enabled_flags = {
                 "x": getattr(self, "twitter_enabled", True),
@@ -192,7 +221,9 @@ class SocialYtdlpMixin:
                     if (cookie_path and os.path.exists(cookie_path))
                     else None
                 ),
-                "extractor_args": {"youtube": {"player_client": ["android"]}},
+                "extractor_args": self._sp_yt_extractor_args(
+                    getattr(self, "youtube_player_client", "default")
+                ),
                 "sleep_interval_requests": 1,
                 "max_sleep_interval_requests": 3,
             }
@@ -202,11 +233,16 @@ class SocialYtdlpMixin:
             ins_data = None
             weibo_data = None
             douyin_data = None
+            pixiv_data = None
+            artstation_data = None
 
             try:
-                info = await asyncio.to_thread(
-                    self._extract_info, url, probe_opts
-                )
+                # Pixiv / ArtStation 为图片站，yt-dlp 探测只会带来无意义的
+                # 网络请求，直接走下面各自的官方接口解析管道。
+                if platform not in ("pixiv", "artstation"):
+                    info = await asyncio.to_thread(
+                        self._extract_info, url, probe_opts
+                    )
             except Exception as e:
                 err_str = str(e).lower()
                 if platform == "x" and "no video" in err_str:
@@ -283,12 +319,45 @@ class SocialYtdlpMixin:
                                         existing.append(p)
                                         existing_urls.add(p["url"])
                                 tweet_data["photos"] = existing
+                                # 敏感标记不在上面的合并白名单里，必须单独取逻辑或：
+                                # Syndication 返回残缺数据（常见于敏感帖，只给
+                                # tombstone）时，fxtwitter 的标记否则会被整个丢掉。
+                                tweet_data["possibly_sensitive"] = bool(
+                                    tweet_data.get("possibly_sensitive")
+                                    or vx_data.get("possibly_sensitive")
+                                )
             elif platform == "instagram":
+                self._ins_cookie_dead = False
                 if not info:
-                    # 优先走用户配置的第三方中转；未配置或失败时再落到 cookies 链路。
-                    ins_data = await asyncio.to_thread(
-                        self._parse_instagram_mirror, url
-                    )
+                    ins_data = None
+                    # ① 第一优先：yt-dlp 免 Cookie 直连（公开内容常可成功）。
+                    #    即便配置了 Cookie，也先以无登录态尝试，避免被服务端注销
+                    #   （logout_reason:8）的死 Cookie 污染 yt-dlp，导致本可匿名
+                    #    访问的公开帖也整条失败。撞到登录墙时返回 None，继续回退。
+                    if getattr(self, "ig_use_ytdlp", True):
+                        try:
+                            ins_data = await asyncio.to_thread(
+                                self._parse_instagram_ytdlp, url, None
+                            )
+                        except Exception as _e:
+                            logger.warning(
+                                f"[social_parser] yt-dlp Instagram 免 Cookie 失败，"
+                                f"继续回退: {_e}"
+                            )
+                    # ② 第三方中转（支持多个，逗号/换行分隔，逐个尝试）
+                    if not ins_data:
+                        mirror_list = [
+                            m.strip()
+                            for m in re.split(r"[,\n]", str(getattr(self, "ig_mirror_url", "") or ""))
+                            if m.strip()
+                        ]
+                        for murl in mirror_list:
+                            ins_data = await asyncio.to_thread(
+                                self._parse_instagram_mirror, url, murl
+                            )
+                            if ins_data:
+                                break
+                    # ③ 官方 Cookie 通道（仅当配置了有效登录态 Cookie 时生效）
                     if not ins_data:
                         ins_data = await asyncio.to_thread(
                             self._parse_instagram_fallback, url, cookie_path
@@ -313,6 +382,27 @@ class SocialYtdlpMixin:
                             "uploader": douyin_data.get("uploader", "抖音用户"),
                             "description": douyin_data.get("text", ""),
                         }
+            elif platform == "pixiv":
+                logger.info("[social_parser] 切入 Pixiv 官方 Ajax 解析管道...")
+                pixiv_data = await asyncio.to_thread(
+                    self._parse_pixiv_illust, url, cookie_path
+                )
+            elif platform == "artstation":
+                logger.info("[social_parser] 切入 ArtStation 官方 JSON 解析管道...")
+                artstation_data = await asyncio.to_thread(
+                    self._parse_artstation, url, cookie_path
+                )
+
+            # X 的敏感标记由作者勾选，命中后所有媒体在发送前统一上下翻转。
+            x_sensitive = bool(
+                platform == "x"
+                and tweet_data
+                and tweet_data.get("possibly_sensitive")
+            )
+            if x_sensitive:
+                logger.info(
+                    "[social_parser] X 内容带敏感标记，媒体将在发送前上下翻转"
+                )
 
             # 3. 整合基础文本及作者核心字段
             if platform == "x" and tweet_data:
@@ -331,6 +421,14 @@ class SocialYtdlpMixin:
                 uploader = weibo_data.get("uploader") or "未知作者"
                 text_content = weibo_data.get("text") or ""
                 title = ""
+            elif platform == "pixiv" and pixiv_data:
+                uploader = pixiv_data.get("uploader") or "未知作者"
+                text_content = pixiv_data.get("text") or ""
+                title = pixiv_data.get("title") or ""
+            elif platform == "artstation" and artstation_data:
+                uploader = artstation_data.get("uploader") or "未知作者"
+                text_content = artstation_data.get("text") or ""
+                title = artstation_data.get("title") or ""
             elif info:
                 title = info.get("title") or ""
                 description = info.get("description") or ""
@@ -343,10 +441,31 @@ class SocialYtdlpMixin:
             else:
                 hint = ""
                 if platform == "instagram":
+                    if getattr(self, "_ins_cookie_dead", False):
+                        hint = (
+                            "。Instagram 登录 Cookie 已被 Instagram 服务端注销"
+                            "（官方接口返回 login_required / logout_reason），并非网络问题。"
+                            "请重新在浏览器登录 Instagram 后重新导出 cookies.txt 覆盖"
+                            " 插件 cookies/instagram/ 目录，或在插件「Instagram 设置」中"
+                            "填写第三方解析中转地址"
+                        )
+                    else:
+                        hint = (
+                            "。Instagram 官方通道对匿名请求一律返回 login_required，"
+                            "可在插件配置「Instagram 设置」中填写第三方解析中转地址，"
+                            "或改用登录态 Cookie 解析"
+                        )
+                if platform == "pixiv":
                     hint = (
-                        "。Instagram 官方通道对匿名请求一律返回 login_required，"
-                        "可在插件配置「Instagram 设置」中填写第三方解析中转地址，"
-                        "或改用登录态 Cookie 解析"
+                        "。Pixiv 作品可能已删除、设为私密或受年龄限制；"
+                        "如需解析登录/限制级内容，请在插件目录"
+                        " cookies/pixiv/cookies.txt 放置浏览器导出的登录 Cookie"
+                    )
+                elif platform == "artstation":
+                    hint = (
+                        "。ArtStation 作品可能已删除、设为私密或受年龄限制；"
+                        "如需解析登录/限制级内容，请在插件目录"
+                        " cookies/artstation/cookies.txt 放置浏览器导出的登录 Cookie"
                     )
                 raise Exception(
                     f"该 {platform_name}"
@@ -365,6 +484,18 @@ class SocialYtdlpMixin:
             ):
                 has_video = True
             elif platform == "x" and tweet_data and tweet_data.get("video_url"):
+                has_video = True
+            elif (
+                platform == "pixiv"
+                and pixiv_data
+                and pixiv_data.get("ugoira")
+            ):
+                has_video = True
+            elif (
+                platform == "artstation"
+                and artstation_data
+                and artstation_data.get("video_url")
+            ):
                 has_video = True
             elif platform in ("youtube", "tiktok") and info:
                 has_video = True
@@ -423,6 +554,14 @@ class SocialYtdlpMixin:
                 for img in douyin_data.get("images", []) or []:
                     if img and img not in image_urls:
                         image_urls.append(img)
+            elif platform == "pixiv" and pixiv_data:
+                for img in pixiv_data.get("images", []) or []:
+                    if img and img not in image_urls:
+                        image_urls.append(img)
+            elif platform == "artstation" and artstation_data:
+                for img in artstation_data.get("images", []) or []:
+                    if img and img not in image_urls:
+                        image_urls.append(img)
 
             if not image_urls and info:
                 self._extract_images_from_info(info, image_urls)
@@ -443,6 +582,17 @@ class SocialYtdlpMixin:
                             self._download_image, img_url
                         )
                         if img_path and os.path.exists(img_path):
+                            if x_sensitive:
+                                flipped = await asyncio.to_thread(
+                                    flip_media_vertical_sync,
+                                    img_path,
+                                    getattr(self, "ffmpeg_exe", None),
+                                )
+                                if flipped:
+                                    logger.info(
+                                        "[social_parser] 敏感内容已上下翻转:"
+                                        f" {os.path.basename(img_path)}"
+                                    )
                             downloaded_images.append(img_path)
                             local_files_to_clean.append(img_path)
                     except Exception as img_err:
@@ -502,11 +652,48 @@ class SocialYtdlpMixin:
                             "https://www.instagram.com/",
                             True,
                         )
+                        # DASH 音画分离：yt-dlp 直链是纯视频流（acodec=none），
+                        # 必须把独立音频流合并进去，否则发出去的视频没有声音。
+                        ig_audio = ins_data.get("audio_url")
+                        if ig_audio:
+                            merged = await asyncio.to_thread(
+                                self._merge_video_with_audio_url,
+                                local_file_path,
+                                ig_audio,
+                            )
+                            if merged:
+                                local_file_path = merged
+                                logger.info(
+                                    "[social_parser] Instagram 音轨已合并"
+                                    f" -> {os.path.basename(local_file_path)}"
+                                )
                         download_info = {
                             "title": text_content[:30],
                             "uploader": uploader,
                             "duration": 0,
                         }
+                    elif platform == "pixiv" and pixiv_data and pixiv_data.get("ugoira"):
+                        local_file_path = await asyncio.to_thread(
+                            self._sp_download_pixiv_ugoira,
+                            pixiv_data["ugoira"],
+                        )
+                        download_info = {
+                            "title": (pixiv_data.get("title") or "")[:30],
+                            "uploader": uploader,
+                            "duration": pixiv_data.get("duration") or 0,
+                        }
+                    elif (
+                        platform == "artstation"
+                        and artstation_data
+                        and artstation_data.get("video_url")
+                    ):
+                        # 嵌入的 YouTube / Vimeo 视频交给 yt-dlp 链路下载，
+                        # 不要传入 ArtStation 的 Cookie（域名不匹配）。
+                        local_file_path, download_info = await asyncio.to_thread(
+                            self._download_video_manual_merge,
+                            artstation_data["video_url"],
+                            "",
+                        )
                     elif platform == "instagram":
                         local_file_path, download_info = await asyncio.to_thread(
                             self._download_video_direct, url, cookie_path
@@ -516,6 +703,61 @@ class SocialYtdlpMixin:
                         local_file_path, download_info = await asyncio.to_thread(
                             self._download_video_manual_merge, url, cookie_path
                         )
+
+                    # 通用音轨兜底：DASH 音画分离源（Instagram Reel / 抖音部分
+                    # 第三方直链）下载后可能只有纯视频流。用 ffmpeg 探测，若确实
+                    # 无音轨，则用 yt-dlp 的 bestvideo+bestaudio 重新下载合并，
+                    # 确保发出去的视频有声音。失败时保留原文件，不影响主链路。
+                    if (
+                        local_file_path
+                        and os.path.exists(local_file_path)
+                        and platform != "pixiv"
+                        and not await asyncio.to_thread(
+                            self._has_audio_stream, local_file_path
+                        )
+                    ):
+                        logger.info(
+                            f"[social_parser] 检测到 [{platform_name}] 视频无音轨，"
+                            "尝试 yt-dlp 合并重下..."
+                        )
+                        try:
+                            fixed_path, fixed_info = await asyncio.to_thread(
+                                self._download_video_manual_merge, url, cookie_path
+                            )
+                            if (
+                                fixed_path
+                                and os.path.exists(fixed_path)
+                                and await asyncio.to_thread(
+                                    self._has_audio_stream, fixed_path
+                                )
+                            ):
+                                local_file_path = fixed_path
+                                download_info = fixed_info or download_info
+                                logger.info("[social_parser] 音轨兜底合并成功")
+                            else:
+                                logger.warning(
+                                    "[social_parser] 音轨兜底重下仍无声音，保留原视频"
+                                )
+                        except Exception as fix_err:
+                            logger.warning(
+                                f"[social_parser] 音轨兜底合并失败，保留原视频: {fix_err}"
+                            )
+
+                    if (
+                        x_sensitive
+                        and local_file_path
+                        and os.path.exists(local_file_path)
+                    ):
+                        flipped = await asyncio.to_thread(
+                            flip_media_vertical_sync,
+                            local_file_path,
+                            getattr(self, "ffmpeg_exe", None),
+                        )
+                        if flipped:
+                            logger.info(
+                                "[social_parser] 敏感内容已上下翻转:"
+                                f" {os.path.basename(local_file_path)}"
+                            )
                 except Exception as e:
                     logger.warning(f"[social_parser] 视频下载失败，将回退为图文: {e}")
                     has_video = False
@@ -569,8 +811,9 @@ class SocialYtdlpMixin:
                             download_info["width"] = probe["width"]
                             download_info["height"] = probe["height"]
 
-            # 纯视频帖子不发送图片（封面图）
-            if has_video and local_file_path:
+            # 纯视频帖子不发送图片（封面图）；ArtStation 作品里图片和嵌入
+            # 视频是并列素材，视频成功时仍应保留图片。
+            if has_video and local_file_path and platform != "artstation":
                 for img_path in downloaded_images:
                     if img_path in local_files_to_clean:
                         local_files_to_clean.remove(img_path)
@@ -646,20 +889,35 @@ class SocialYtdlpMixin:
 
             if downloaded_images:
                 await asyncio.sleep(0.5)
-                image_chain = []
-                for img_path in downloaded_images:
-                    if hasattr(Image, "fromFileSystem"):
-                        image_chain.append(Image.fromFileSystem(img_path))
-                    elif hasattr(Image, "fromPath"):
-                        image_chain.append(Image.fromPath(img_path))
-                    else:
-                        image_chain.append(Image(file=img_path))
-                try:
-                    yield event.chain_result(image_chain)
-                except Exception as img_send_err:
-                    logger.error(
-                        f"[social_parser] 高清图片发送失败: {img_send_err}"
-                    )
+                if platform == "pixiv":
+                    # Pixiv 原图动辄数 MB，Image 组件会被 aiocqhttp 转成
+                    # base64 再发给 NapCat，大图容易触发 QQNT sendMsg 回调
+                    # 超时（retcode 1200）。这里直接作为本地文件发送。
+                    file_chain = [
+                        File(name=os.path.basename(path) or "pixiv_image", file=path)
+                        for path in downloaded_images
+                    ]
+                    try:
+                        yield event.chain_result(file_chain)
+                    except Exception as file_send_err:
+                        logger.error(
+                            f"[social_parser] Pixiv 文件发送失败: {file_send_err}"
+                        )
+                else:
+                    image_chain = []
+                    for img_path in downloaded_images:
+                        if hasattr(Image, "fromFileSystem"):
+                            image_chain.append(Image.fromFileSystem(img_path))
+                        elif hasattr(Image, "fromPath"):
+                            image_chain.append(Image.fromPath(img_path))
+                        else:
+                            image_chain.append(Image(file=img_path))
+                    try:
+                        yield event.chain_result(image_chain)
+                    except Exception as img_send_err:
+                        logger.error(
+                            f"[social_parser] 高清图片发送失败: {img_send_err}"
+                        )
 
         except Exception as e:
             logger.error(f"[social_parser] 解析失败: {e}")
@@ -705,6 +963,292 @@ class SocialYtdlpMixin:
                 if entry and entry.get("display_url"):
                     if entry["display_url"] not in image_urls:
                         image_urls.append(entry["display_url"])
+
+    # ========== Pixiv 专属解析 ==========
+    def _sp_browser_session(
+        self,
+        cookie_path: str | None = None,
+        referer: str = "https://www.pixiv.net/",
+        extra_headers: dict | None = None,
+        cookie_label: str = "站点",
+    ) -> requests.Session:
+        """创建带浏览器请求头与可选登录 Cookie 的会话。"""
+        session = requests.Session()
+        headers = {
+            "User-Agent": self.user_agent,
+            "Referer": referer,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        session.headers.update(headers)
+        if cookie_path and os.path.exists(cookie_path):
+            try:
+                with open(cookie_path, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if line.startswith("#HttpOnly_"):
+                            line = line[len("#HttpOnly_") :]
+                        if not line or line.startswith("#"):
+                            continue
+                        parts = line.split("\t")
+                        if len(parts) >= 7:
+                            domain, _, path, _, _, name, value = parts[:7]
+                            session.cookies.set(
+                                name.strip(),
+                                value.strip(),
+                                domain=domain.strip(),
+                                path=path.strip() or "/",
+                            )
+                logger.info(f"[social_parser] 已载入{cookie_label}登录 Cookie")
+            except Exception as e:
+                logger.warning(f"[social_parser] 载入{cookie_label} Cookie 失败: {e}")
+        return session
+
+    def _sp_pixiv_json(self, session: requests.Session, url: str, params=None) -> dict:
+        proxies = (
+            {"http": self.proxy_url, "https": self.proxy_url}
+            if self.proxy_url
+            else None
+        )
+        resp = session.get(
+            url, params=params, proxies=proxies, timeout=25, verify=False
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict) or data.get("error"):
+            message = data.get("message") if isinstance(data, dict) else "未知错误"
+            raise Exception(f"Pixiv 接口返回错误: {message}")
+        return data.get("body") or {}
+
+    def _parse_pixiv_illust(self, url: str, cookie_path: str | None = None) -> dict:
+        """解析 Pixiv 作品页，返回统一结构（图文 / 动图）。"""
+        session = self._sp_browser_session(cookie_path, cookie_label="Pixiv")
+
+        # pixiv.me 是短链，先跟随跳转拿到 /artworks/<id>
+        if "pixiv.me" in url.lower():
+            proxies = (
+                {"http": self.proxy_url, "https": self.proxy_url}
+                if self.proxy_url
+                else None
+            )
+            resp = session.get(url, proxies=proxies, timeout=25, verify=False)
+            url = resp.url
+
+        match = re.search(r"/(?:artworks|i)/(\d+)", url) or re.search(
+            r"illust_id=(\d+)", url
+        )
+        if not match:
+            raise Exception("无法从 Pixiv 链接中提取作品 ID")
+
+        illust_id = match.group(1)
+        base = f"https://www.pixiv.net/ajax/illust/{illust_id}"
+        meta = self._sp_pixiv_json(session, base)
+        pages = self._sp_pixiv_json(session, f"{base}/pages") or []
+
+        caption = str(meta.get("illustComment") or meta.get("description") or "")
+        caption = re.sub(r"<br\s*/?>", "\n", caption, flags=re.I)
+        caption = html.unescape(re.sub(r"<[^>]+>", "", caption)).strip()
+        title = str(meta.get("illustTitle") or meta.get("title") or "")
+        text = "\n".join(part for part in (title, caption) if part)
+
+        images: list[str] = []
+        ugoira = None
+        duration = 0
+        try:
+            illust_type = int(meta.get("illustType") or 0)
+        except (TypeError, ValueError):
+            illust_type = 0
+
+        if illust_type == 2:
+            # うごイラ：zip 包 + 逐帧延时，下载后由 ffmpeg 合成 MP4
+            u_meta = self._sp_pixiv_json(session, f"{base}/ugoira_meta") or {}
+            frames = u_meta.get("frames") or []
+            ugoira = {
+                "zip_url": u_meta.get("originalSrc") or u_meta.get("src"),
+                "frames": frames,
+            }
+            duration = round(
+                sum(int(f.get("delay") or 0) for f in frames) / 1000, 2
+            )
+        else:
+            for page in pages:
+                urls = page.get("urls") or {}
+                img = (
+                    urls.get("original")
+                    or urls.get("regular")
+                    or urls.get("small")
+                )
+                if img and img not in images:
+                    images.append(img)
+
+        if not images and not ugoira:
+            raise Exception("Pixiv 作品没有可下载的媒体")
+
+        return {
+            "uploader": meta.get("userName") or "未知作者",
+            "title": title,
+            "text": text,
+            "images": images,
+            "ugoira": ugoira,
+            "duration": duration,
+        }
+
+    def _sp_download_pixiv_ugoira(self, ugoira: dict) -> str:
+        """下载 Pixiv 动图帧包并用ffmpeg合成 MP4。"""
+        zip_url = ugoira.get("zip_url")
+        frames = ugoira.get("frames") or []
+        if not zip_url or not frames:
+            raise Exception("Pixiv 动图元数据不完整")
+
+        zip_path = self._download_direct_file(
+            zip_url, ".zip", "https://www.pixiv.net/", True
+        )
+        work_dir = tempfile.mkdtemp(prefix="pixiv_ugoira_")
+        out_path = os.path.join(
+            tempfile.gettempdir(), f"pixiv_ugoira_{int(time.time() * 1000)}.mp4"
+        )
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(work_dir)
+
+            lines = []
+            for index, frame in enumerate(frames):
+                name = str(frame.get("file") or f"{index:06d}.jpg")
+                frame_path = os.path.join(work_dir, name).replace("\\", "/")
+                lines.append(f"file '{frame_path}'")
+                lines.append(
+                    "duration "
+                    f"{max(1, int(frame.get('delay') or 100)) / 1000:.3f}"
+                )
+            last_name = str(frames[-1].get("file") or "000000.jpg")
+            last_path = os.path.join(work_dir, last_name).replace("\\", "/")
+            lines.append(f"file '{last_path}'")
+
+            list_path = os.path.join(work_dir, "concat.txt")
+            with open(list_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+
+            ffmpeg = self.ffmpeg_exe or "ffmpeg"
+            head = [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", list_path]
+            tail = [
+                "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "18",
+                "-movflags", "+faststart", out_path,
+            ]
+            result = subprocess.run(
+                head + ["-fps_mode", "vfr"] + tail,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if result.returncode != 0:
+                # 旧版 ffmpeg 没有 -fps_mode，回退到已废弃的 -vsync
+                result = subprocess.run(
+                    head + ["-vsync", "vfr"] + tail,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+            if result.returncode != 0:
+                raise Exception(
+                    "Pixiv 动图转码失败: " + (result.stderr or "")[-200:]
+                )
+            if not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
+                raise Exception("Pixiv 动图转码结果异常")
+            return out_path
+        finally:
+            if os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except Exception:
+                    pass
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    # ========== ArtStation 专属解析 ==========
+    def _parse_artstation(self, url: str, cookie_path: str | None = None) -> dict:
+        """解析 ArtStation 单件作品页，返回图片列表与可选嵌入视频链接。"""
+        match = re.search(
+            r"artstation\.com/(?:artwork|projects)/([A-Za-z0-9_-]+)", url
+        )
+        if not match:
+            raise Exception("无法从 ArtStation 链接中提取作品 ID")
+        work_id = match.group(1)
+
+        # ArtStation 的 JSON 接口对请求头敏感，缺少 Sec-Fetch-* 会被
+        # Cloudflare 拦截返回 403 挑战页。
+        session = self._sp_browser_session(
+            cookie_path,
+            referer="https://www.artstation.com/",
+            extra_headers={
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+            },
+            cookie_label="ArtStation",
+        )
+        proxies = (
+            {"http": self.proxy_url, "https": self.proxy_url}
+            if self.proxy_url
+            else None
+        )
+        api_url = f"https://www.artstation.com/projects/{work_id}.json"
+        resp = session.get(api_url, proxies=proxies, timeout=25, verify=False)
+        if resp.status_code != 200:
+            raise Exception(
+                f"ArtStation 接口返回 HTTP {resp.status_code}"
+                "（可能触发 Cloudflare 校验或作品已删除）"
+            )
+        try:
+            data = resp.json()
+        except Exception as e:
+            raise Exception(f"ArtStation 接口返回非 JSON 内容: {e}")
+
+        images: list[str] = []
+        video_url = None
+        for asset in data.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            if asset.get("asset_type") == "video" or asset.get("has_embedded_player"):
+                iframe = str(asset.get("player_embedded") or "")
+                match_video = re.search(
+                    r"(?:youtube(?:-nocookie)?\.com/(?:embed|v)/|youtu\.be/)"
+                    r"([A-Za-z0-9_-]+)",
+                    iframe,
+                )
+                if match_video:
+                    video_url = (
+                        f"https://www.youtube.com/watch?v={match_video.group(1)}"
+                    )
+                else:
+                    match_vimeo = re.search(r"player\.vimeo\.com/video/(\d+)", iframe)
+                    if match_vimeo:
+                        video_url = f"https://vimeo.com/{match_vimeo.group(1)}"
+                continue
+            img = asset.get("image_url")
+            if img and img not in images:
+                images.append(img)
+
+        if not images and not video_url:
+            raise Exception("ArtStation 作品没有可下载的媒体")
+
+        caption = re.sub(
+            r"<br\s*/?>",
+            "\n",
+            str(data.get("description") or ""),
+            flags=re.I,
+        )
+        caption = html.unescape(re.sub(r"<[^>]+>", "", caption)).strip()
+        title = str(data.get("title") or "")
+        user = data.get("user") or {}
+
+        return {
+            "uploader": user.get("full_name") or user.get("username") or "未知作者",
+            "title": title,
+            "text": "\n".join(part for part in (title, caption) if part),
+            "images": images,
+            "video_url": video_url,
+        }
 
     # ========== 抖音专属解析 ==========
     def _parse_douyin_fallback(self, url: str) -> dict:
@@ -1074,21 +1618,61 @@ class SocialYtdlpMixin:
         return None
 
     # ========== 视频下载 ==========
-    def _download_video_manual_merge(self, url: str, cookie_path: str) -> tuple:
-        max_retries = 2
+    def _download_video_manual_merge(
+        self,
+        url: str,
+        cookie_path: str,
+        player_client: str | None = None,
+    ) -> tuple:
+        configured = str(
+            player_client
+            or getattr(self, "youtube_player_client", "default")
+            or "default"
+        ).strip() or "default"
+        # YouTube 的 player_client 会随站点策略失效（典型报错：
+        # "Requested format is not available" / HTTP 403）。默认客户端失败后
+        # 自动改用 tv_embedded 再试一轮，避免单客户端被封后整条链路不可用。
+        clients = [configured]
+        if configured != "tv_embedded":
+            clients.append("tv_embedded")
+
         last_error = None
-        for attempt in range(max_retries):
-            try:
-                return self._do_download_video_manual_merge(url, cookie_path)
-            except Exception as e:
-                last_error = e
-                logger.warning(f"[social_parser] 视频下载失败 (尝试 {attempt+1}/{max_retries}): {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(5)
-                    continue
+        for client_index, active_client in enumerate(clients):
+            max_retries = 2 if client_index == 0 else 1
+            for attempt in range(max_retries):
+                try:
+                    return self._do_download_video_manual_merge(
+                        url, cookie_path, active_client
+                    )
+                except Exception as e:
+                    last_error = e
+                    logger.warning(
+                        f"[social_parser] 视频下载失败 (客户端 {active_client}, "
+                        f"尝试 {attempt+1}/{max_retries}): {e}"
+                    )
+                    if attempt < max_retries - 1:
+                        time.sleep(5)
+            error_text = str(last_error or "")
+            recoverable = (
+                "Requested format is not available" in error_text
+                or "403" in error_text
+                or "Sign in to confirm" in error_text
+            )
+            if client_index == 0 and recoverable:
+                logger.warning(
+                    "[social_parser] 当前 YouTube 客户端不可用，自动回退"
+                    " tv_embedded 重试"
+                )
+                continue
+            break
         raise last_error
 
-    def _do_download_video_manual_merge(self, url: str, cookie_path: str) -> tuple:
+    def _do_download_video_manual_merge(
+        self,
+        url: str,
+        cookie_path: str,
+        player_client: str = "default",
+    ) -> tuple:
         ts = int(time.time())
         temp_dir = tempfile.gettempdir()
         out_path = os.path.join(temp_dir, f"merged_{ts}.mp4")
@@ -1113,7 +1697,7 @@ class SocialYtdlpMixin:
                 "bestvideo[height<=2160][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best"
             ),
             "merge_output_format": "mp4",
-            "extractor_args": {"youtube": {"player_client": ["android"]}},
+            "extractor_args": self._sp_yt_extractor_args(player_client),
             "sleep_interval_requests": 1,
             "max_sleep_interval_requests": 3,
         }
@@ -1148,7 +1732,7 @@ class SocialYtdlpMixin:
                 if (cookie_path and os.path.exists(cookie_path))
                 else None
             ),
-            "extractor_args": {"youtube": {"player_client": ["android"]}},
+            "extractor_args": self._sp_yt_extractor_args(player_client),
             "sleep_interval_requests": 1,
             "max_sleep_interval_requests": 3,
         }
@@ -1184,7 +1768,12 @@ class SocialYtdlpMixin:
 
         return out_path, v_info
 
-    def _download_video_direct(self, url: str, cookie_path: str) -> tuple:
+    def _download_video_direct(
+        self,
+        url: str,
+        cookie_path: str,
+        player_client: str | None = None,
+    ) -> tuple:
         ts = int(time.time())
         temp_dir = tempfile.gettempdir()
         out_tmpl = os.path.join(temp_dir, f"direct_{ts}_%(id)s.%(ext)s")
@@ -1200,7 +1789,7 @@ class SocialYtdlpMixin:
             ),
             "outtmpl": out_tmpl,
             "format": "best",
-            "extractor_args": {"youtube": {"player_client": ["android"]}},
+            "extractor_args": self._sp_yt_extractor_args(player_client),
             "sleep_interval_requests": 1,
             "max_sleep_interval_requests": 3,
         }
@@ -1421,6 +2010,7 @@ class SocialYtdlpMixin:
             "text": (main_text + sub_text).strip(),
             "photos": photos,
             "video_url": video_url,
+            "possibly_sensitive": bool(raw.get("possibly_sensitive", False)),
         }
 
     def _parse_fxtwitter_fallback(self, tweet_id: str) -> dict:
@@ -1537,6 +2127,11 @@ class SocialYtdlpMixin:
             "duration": duration,
             "width": width,
             "height": height,
+            "possibly_sensitive": (
+                bool(tweet.get("possibly_sensitive", False))
+                if isinstance(tweet, dict)
+                else False
+            ),
         }
 
     # ========== Instagram 备用解析 ==========
@@ -1554,7 +2149,9 @@ class SocialYtdlpMixin:
                     if len(parts) < 7:
                         parts = line.split()
                     if len(parts) >= 7:
-                        cookies[parts[5]] = parts[6]
+                        # yt-dlp 导出的 cookie 中 sessionid 等可能带百分号编码
+                        # （如 %3A 表示冒号），直接原样发送 IG 不认，需解码。
+                        cookies[parts[5]] = unquote(parts[6])
         except Exception:
             pass
         return cookies
@@ -1569,7 +2166,224 @@ class SocialYtdlpMixin:
             media_id = media_id * 64 + idx
         return media_id
 
-    def _parse_instagram_mirror(self, url: str) -> dict | None:
+    def _best_video_url(self, formats) -> str | None:
+        """从 yt-dlp 的 formats 列表里挑分辨率最高的视频直链（需含视频流）。"""
+        vid = [
+            f
+            for f in (formats or [])
+            if f.get("vcodec") and str(f.get("vcodec")) != "none" and f.get("url")
+        ]
+        if not vid:
+            return None
+        vid.sort(
+            key=lambda f: (int(f.get("height") or 0), int(f.get("width") or 0)),
+            reverse=True,
+        )
+        return vid[0].get("url")
+
+    def _best_audio_url(self, formats) -> str | None:
+        """从 yt-dlp 的 formats 列表里挑最佳纯音频直链。
+
+        Instagram Reel / 抖音等 DASH 音画分离源会把音频放在独立的
+        ``acodec!=none, vcodec=none`` 流里，必须与视频流合并才有声音。
+        """
+        aud = [
+            f
+            for f in (formats or [])
+            if f.get("url")
+            and f.get("acodec")
+            and str(f.get("acodec")) != "none"
+            and (not f.get("vcodec") or str(f.get("vcodec")) == "none")
+        ]
+        if not aud:
+            return None
+        aud.sort(
+            key=lambda f: int(f.get("abr") or f.get("tbr") or 0),
+            reverse=True,
+        )
+        return aud[0].get("url")
+
+    def _merge_video_with_audio_url(
+        self,
+        video_path: str,
+        audio_url: str,
+        referer: str = "https://www.instagram.com/",
+    ) -> str | None:
+        """下载音频流并与已下载的无声视频合并，返回合并后的文件路径。
+
+        失败时返回 None，由调用方保留原视频，不影响主链路。
+        """
+        ts = int(time.time())
+        temp_dir = tempfile.gettempdir()
+        audio_path = os.path.join(temp_dir, f"ig_audio_{ts}.m4a")
+        out_path = os.path.join(temp_dir, f"ig_av_{ts}.mp4")
+        headers = {"User-Agent": self.user_agent, "Referer": referer}
+        proxies = (
+            {"http": self.proxy_url, "https": self.proxy_url}
+            if self.proxy_url
+            else None
+        )
+        try:
+            resp = requests.get(
+                audio_url,
+                headers=headers,
+                proxies=proxies,
+                timeout=60,
+                verify=False,
+                stream=True,
+            )
+            resp.raise_for_status()
+            with open(audio_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+            if not os.path.exists(audio_path) or os.path.getsize(audio_path) < 512:
+                raise Exception("音频流下载失败或体积异常")
+            self._ffmpeg_merge_smart(video_path, audio_path, out_path)
+            if not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
+                raise Exception("音画合并结果异常")
+        except Exception as e:
+            logger.warning(f"[social_parser] 音轨下载/合并失败: {e}")
+            return None
+        finally:
+            if os.path.exists(audio_path):
+                try:
+                    os.remove(audio_path)
+                except Exception:
+                    pass
+        # 合并成功：移除无声原文件，避免临时目录堆积
+        if out_path != video_path and os.path.exists(video_path):
+            try:
+                os.remove(video_path)
+            except Exception:
+                pass
+        return out_path
+
+    def _best_thumb_url(self, thumbs) -> str | None:
+        """从 yt-dlp 的 thumbnails 列表里挑像素面积最大的图片直链。"""
+        ts = [t for t in (thumbs or []) if t.get("url")]
+        if not ts:
+            return None
+        ts.sort(
+            key=lambda t: int(t.get("width") or 0) * int(t.get("height") or 1),
+            reverse=True,
+        )
+        return ts[0].get("url")
+
+    def _parse_instagram_ytdlp(
+        self, url: str, cookie_file: str | None = None
+    ) -> dict | None:
+        """使用 yt-dlp 的 Instagram 专用提取器解析（免 Cookie 优先）。
+
+        与第三方中转 / 官方 Cookie 通道并列，作为 Instagram 解析的第一优先入口。
+        默认不传 cookie_file（即免 Cookie 直连）：公开帖子通常由 yt-dlp 社区维护的
+        Instagram 提取器直接抓取成功；仅当调用方显式传入时才挂登录态 Cookie。
+
+        安全边界：
+        - 仅接受 instagram.com 链接，拒绝任意内网 / 非 IG 地址（防 SSRF）；
+        - 通过 allowed_extractors 禁用 generic 提取器，避免 yt-dlp 把链接当作
+          任意网页 / 内网地址去抓取。
+
+        返回与 _parse_instagram_mirror 相同结构的 dict，便于复用下游下载 / 翻转 /
+        发送管线（images 为图片直链列表，video_url 为视频直链或 None）。
+        """
+        if "instagram.com" not in url.lower():
+            logger.warning(
+                "[social_parser] 拒绝非 Instagram 链接进入 yt-dlp 解析: " + url
+            )
+            return None
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "no_color": True,
+            "proxy": self.proxy_url or None,
+            "cookiefile": (
+                cookie_file
+                if (cookie_file and os.path.exists(cookie_file))
+                else None
+            ),
+            # 禁用 generic 提取器，仅允许站点专用提取器（含 Instagram），防 SSRF
+            "allowed_extractors": ["default", "-generic"],
+            "ignore_no_formats_error": True,
+            "noplaylist": False,
+            "playlist_items": "1-10",
+            "sleep_interval_requests": 1,
+            "max_sleep_interval_requests": 3,
+        }
+        try:
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as e:
+            err = str(e).lower()
+            if (
+                "login required" in err
+                or "not logged in" in err
+                or "401" in err
+                or "could not authenticate" in err
+            ):
+                logger.info(
+                    "[social_parser] yt-dlp Instagram 免 Cookie 抓取被要求登录"
+                    "（公开内容已加固；私密 / 限流内容需 Cookie 或第三方中转）: "
+                    + str(e)[:120]
+                )
+            else:
+                logger.warning(f"[social_parser] yt-dlp Instagram 解析异常: {e}")
+            return None
+        if not info:
+            return None
+
+        images, video_url, audio_url = [], None, None
+        if info.get("_type") == "playlist" and info.get("entries"):
+            # 图文 carousel：每个 entry 要么含视频流，要么是一张图（在 thumbnails 里）
+            for entry in info["entries"][:10]:
+                if not entry:
+                    continue
+                vu = self._best_video_url(entry.get("formats"))
+                if vu and not video_url:
+                    video_url = vu
+                    audio_url = self._best_audio_url(entry.get("formats"))
+                else:
+                    iu = self._best_thumb_url(entry.get("thumbnails"))
+                    if iu and iu not in images:
+                        images.append(iu)
+        else:
+            vu = self._best_video_url(info.get("formats"))
+            if vu:
+                video_url = vu
+                audio_url = self._best_audio_url(info.get("formats"))
+            else:
+                iu = self._best_thumb_url(info.get("thumbnails"))
+                if iu:
+                    images.append(iu)
+
+        # 纯视频帖的封面不应作为图片发送，这里 images 保持为空即符合下游预期。
+        text = (info.get("description") or info.get("title") or "").strip()
+        uploader = (
+            info.get("uploader")
+            or info.get("channel")
+            or info.get("uploader_id")
+            or "未知作者"
+        )
+        if not (images or video_url):
+            logger.warning(
+                "[social_parser] yt-dlp Instagram 未提取到任何可下载媒体"
+                "（可能为私密账号 / 已删除 / 需登录）"
+            )
+            return None
+        logger.info(
+            "[social_parser] yt-dlp Instagram 解析成功（图片"
+            f" {len(images)} 张{'，含视频直链' if video_url else ''}）"
+        )
+        return {
+            "uploader": uploader,
+            "text": text,
+            "images": images[:9],
+            "video_url": video_url,
+            "audio_url": audio_url,
+            "source": "ytdlp",
+        }
+
+    def _parse_instagram_mirror(self, url: str, mirror_url: str | None = None) -> dict | None:
         """走用户配置的第三方解析中转地址（可选通道）。
 
         Instagram 官方通道对匿名请求一律返回 login_required，而登录态 cookies
@@ -1577,8 +2391,10 @@ class SocialYtdlpMixin:
         走它：地址中可用 {url}（帖子链接）或 {code}（帖子短码）作为占位符，未含
         占位符时自动以 ?url= 形式附加。返回体按 JSON 优先、HTML 兜底解析。
         未配置中转地址时返回 None，不影响原有 cookies 链路。
+
+        可同时配置多个中转地址（逗号或换行分隔），逐个尝试直到成功。
         """
-        mirror = str(getattr(self, "ig_mirror_url", "") or "").strip()
+        mirror = str(mirror_url or getattr(self, "ig_mirror_url", "") or "").strip()
         if not mirror:
             return None
         match = re.search(r"/(?:p|reel|tv|stories|share/p)/([^/?#\s]+)", url)
@@ -1767,6 +2583,7 @@ class SocialYtdlpMixin:
             logger.error("[social_parser] 未能从URL中提取到 Instagram 帖子短代码")
             return None
         shortcode = match.group(1)
+        self._ins_cookie_dead = False
         uploader, text, images = "未知作者", "", []
         proxies = (
             {"http": self.proxy_url, "https": self.proxy_url}
@@ -1791,8 +2608,10 @@ class SocialYtdlpMixin:
             "X-IG-App-ID": "936619743392459",
         }
         try:
-            json_url = f"https://www.instagram.com/p/{shortcode}/?__a=1"
-            resp = requests.get(json_url, headers=base_headers, cookies=official_cookies, proxies=proxies, timeout=12, verify=False)
+            json_url = f"https://www.instagram.com/p/{shortcode}/?__a=1&__d=1"
+            # 死会话时 IG 会把该端点重定向到自身造成 30 次重定向死循环，
+            # 关掉自动跟随，302/403 一律视为未授权，直接走下一节点。
+            resp = requests.get(json_url, headers=base_headers, cookies=official_cookies, proxies=proxies, timeout=12, verify=False, allow_redirects=False)
             if resp.status_code == 200:
                 try:
                     data = resp.json()
@@ -1818,6 +2637,8 @@ class SocialYtdlpMixin:
                 except:
                     pass
             else:
+                if resp.status_code in (301, 302, 403):
+                    self._ins_cookie_dead = True
                 logger.warning(f"[social_parser] JSON 端点请求失败，状态码: {resp.status_code}")
         except Exception as e:
             logger.warning(f"[social_parser] JSON 端点尝试出错: {e}")
@@ -1825,12 +2646,14 @@ class SocialYtdlpMixin:
             media_id = self._shortcode_to_media_id(shortcode)
             logger.info(f"[social_parser] 通过短码计算出 media_id: {media_id}")
             api_headers = {
-                "User-Agent": "Instagram 300.0.0.29.110 Android (28/9; 440dpi; 1440x2560; ...)",
+                "User-Agent": "Instagram 300.0.0.29.110 Android (28/9; 440dpi; 1440x2560; google; Pixel 4; flame; en_US; 379614385)",
                 "X-IG-App-ID": "936619743392459",
                 "X-Requested-With": "XMLHttpRequest",
+                "Accept": "*/*",
+                "X-IG-Connection-Type": "WIFI",
             }
             api_url = f"https://i.instagram.com/api/v1/media/{media_id}/info/"
-            api_resp = requests.get(api_url, headers=api_headers, cookies=official_cookies, proxies=proxies, timeout=10, verify=False)
+            api_resp = requests.get(api_url, headers=api_headers, cookies=official_cookies, proxies=proxies, timeout=10, verify=False, allow_redirects=False)
             if api_resp.status_code == 200:
                 data = api_resp.json()
                 if "items" in data and data["items"]:
@@ -1846,12 +2669,14 @@ class SocialYtdlpMixin:
                         logger.info("[social_parser] 移动端 API (计算 media_id) 成功获取内容")
                         return {"uploader": uploader, "text": text, "images": images}
             else:
+                if api_resp.status_code == 403 or "login_required" in api_resp.text:
+                    self._ins_cookie_dead = True
                 logger.warning(f"[social_parser] 移动端 API (计算) 请求失败，状态码: {api_resp.status_code}")
         except Exception as e:
             logger.warning(f"[social_parser] 计算 media_id 请求出错: {e}")
         try:
             page_url = f"https://www.instagram.com/p/{shortcode}/"
-            resp = requests.get(page_url, headers=base_headers, cookies=official_cookies, proxies=proxies, timeout=12, verify=False)
+            resp = requests.get(page_url, headers=base_headers, cookies=official_cookies, proxies=proxies, timeout=12, verify=False, allow_redirects=False)
             if resp.status_code == 200:
                 html = resp.text
                 media_id_match = re.search(r'"media_id"\s*:\s*"(\d+)"', html)
@@ -1859,12 +2684,14 @@ class SocialYtdlpMixin:
                     media_id = media_id_match.group(1)
                     logger.info(f"[social_parser] 从页面提取 media_id: {media_id}，尝试移动端 API...")
                     api_headers = {
-                        "User-Agent": "Instagram 300.0.0.29.110 Android (28/9; 440dpi; 1440x2560; ...)",
+                        "User-Agent": "Instagram 300.0.0.29.110 Android (28/9; 440dpi; 1440x2560; google; Pixel 4; flame; en_US; 379614385)",
                         "X-IG-App-ID": "936619743392459",
                         "X-Requested-With": "XMLHttpRequest",
+                        "Accept": "*/*",
+                        "X-IG-Connection-Type": "WIFI",
                     }
                     api_url = f"https://i.instagram.com/api/v1/media/{media_id}/info/"
-                    api_resp = requests.get(api_url, headers=api_headers, cookies=official_cookies, proxies=proxies, timeout=10, verify=False)
+                    api_resp = requests.get(api_url, headers=api_headers, cookies=official_cookies, proxies=proxies, timeout=10, verify=False, allow_redirects=False)
                     if api_resp.status_code == 200:
                         data = api_resp.json()
                         if "items" in data and data["items"]:
@@ -1879,13 +2706,17 @@ class SocialYtdlpMixin:
                             if images:
                                 logger.info("[social_parser] 移动端 API (页面提取 media_id) 成功获取内容")
                                 return {"uploader": uploader, "text": text, "images": images}
+                    elif api_resp.status_code == 403 or "login_required" in api_resp.text:
+                        self._ins_cookie_dead = True
             else:
+                if resp.status_code in (301, 302, 403):
+                    self._ins_cookie_dead = True
                 logger.warning(f"[social_parser] 获取帖子页面失败，状态码: {resp.status_code}")
         except Exception as e:
             logger.warning(f"[social_parser] 页面解析/API 请求出错: {e}")
         try:
             if "html" not in locals() or not html:
-                resp = requests.get(page_url, headers=base_headers, cookies=official_cookies, proxies=proxies, timeout=12, verify=False)
+                resp = requests.get(page_url, headers=base_headers, cookies=official_cookies, proxies=proxies, timeout=12, verify=False, allow_redirects=False)
                 if resp.status_code == 200:
                     html = resp.text
                 else:
@@ -1922,7 +2753,15 @@ class SocialYtdlpMixin:
             else (
                 "https://www.instagram.com/"
                 if "instagram" in url.lower() or "cdninstagram" in url.lower()
-                else "https://x.com/"
+                else (
+                    "https://www.pixiv.net/"
+                    if "pixiv.net" in url.lower() or "pximg.net" in url.lower()
+                    else (
+                        "https://www.artstation.com/"
+                        if "artstation.com" in url.lower()
+                        else "https://x.com/"
+                    )
+                )
             )
         )
         headers = {"User-Agent": self.user_agent, "Referer": referer}
@@ -1965,6 +2804,7 @@ class SocialYtdlpMixin:
             except OSError:
                 pass
             return None
+
         return tmp_file.name
 
     @staticmethod
@@ -2018,6 +2858,31 @@ class SocialYtdlpMixin:
         except Exception:
             pass
         return status
+
+    def _has_audio_stream(self, path: str) -> bool:
+        """用 ffmpeg 探测本地媒体文件是否含音轨。
+
+        - 找到 ``Audio:`` 流 → True
+        - 只有视频流、无任何音轨 → False
+        - 探测失败 / 无法判定 → True（保守放过，避免误触发重下或丢弃正常视频）
+        """
+        ffmpeg = self.ffmpeg_exe or "ffmpeg"
+        try:
+            res = subprocess.run(
+                [ffmpeg, "-i", path],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception:
+            return True
+        output = (res.stderr or "") + (res.stdout or "")
+        if "Audio:" in output:
+            return True
+        if "Video:" in output:
+            # 探测成功、确有视频流，但没有音轨
+            return False
+        return True
 
     def _sp_probe_media_file(self, path: str) -> dict:
         """用 ffmpeg 探测本地媒体文件的时长与分辨率。

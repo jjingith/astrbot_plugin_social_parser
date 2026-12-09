@@ -2,7 +2,7 @@
 
 # astrbot_plugin_social_parser
 
-_✨ B站 · 抖音 · 小红书 · 微博 · X · YouTube · Instagram · TikTok 链接解析 ✨_
+_✨ B站 · 抖音 · 小红书 · 微博 · X · YouTube · Instagram · TikTok · Pixiv · ArtStation 链接解析 ✨_
 
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
@@ -27,6 +27,8 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 | YouTube（油管） | ✅ | ❌ | ❌ | 链接、短链 `youtu.be` |
 | Instagram | ✅ | ✅ | ❌ | 链接 |
 | TikTok | ✅ | ❌ | ❌ | 链接 |
+| Pixiv（P 站） | ✅（うごイラ转 MP4） | ✅（原图） | ❌ | 链接、短链 `pixiv.me` |
+| ArtStation | ✅（内嵌 YouTube / Vimeo） | ✅ | ❌ | 链接 |
 
 - 「图集」：一次发送多张图片，数量上限由各平台 `max_media` 配置控制。
 - 「音频」：**全平台不支持独立音频输出**——音频只作为视频的音轨，合流为 MP4 后随视频一起发送。
@@ -37,7 +39,9 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 | --- | --- | --- |
 | B站 / 抖音 / 小红书 | 原生 API / 原生解析 | 多 P 支持、画质与编码选择、无水印原图优先、Cookie 登录 |
 | 微博 | yt-dlp + 访客 Cookie 回退 | 未配置 Cookie 时用访客 Cookie 解析公开博文 |
-| X / YouTube / Instagram / TikTok | yt-dlp | 需可访问对应站点 |
+| X / YouTube / Instagram / TikTok | yt-dlp | 需可访问对应站点；YouTube 请求客户端跟随配置，失效时自动回退 `tv_embedded` |
+| Pixiv | 官方 Ajax 接口 | `/ajax/illust/<id>` 系列；动图走帧包 + FFmpeg 合成 MP4 |
+| ArtStation | 官方 JSON 接口 | `projects/<id>.json`；需完整浏览器请求头绕过 Cloudflare |
 
 > 海外平台统一走 `proxy_url` 配置的代理（留空则直连）；TikTok 图文帖未做专门适配，当前按视频处理。
 
@@ -53,6 +57,15 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
   自动补全时长 / 分辨率；视频帖下载失败时不会把封面图 / 作者头像当成图文内容发出。
 - **X 解析节点**：syndication 接口自动附带必需的 `token`，第三方节点以 `api.fxtwitter.com`
   为主、`api.vxtwitter.com` 兜底，纯图片帖与敏感内容帖也能正常解析。
+- **Pixiv 解析**：公开插画 / 漫画匿名可解析并发原图；うごイラ（动图）会下载帧包并用
+  FFmpeg 合成为 MP4。为避免数 MB 原图经 base64 发送触发 QQ 超时，Pixiv 图片会以
+  **本地文件**形式发送（不压缩、不降质）。
+- **ArtStation 解析**：解析作品图片，并从内嵌播放器中提取 YouTube / Vimeo 链接交给
+  yt-dlp 下载；图片与视频会一并发送。
+- **YouTube 客户端自动回退**：不再硬编码 `android`，默认由 yt-dlp 自动选择客户端；
+  遇到 `Requested format is not available` / 403 时自动改用 `tv_embedded` 重试。
+- **Instagram 免 Cookie 直连**：默认优先用 yt-dlp 无登录态抓取公开内容，失败后再回退
+  第三方中转与官方 Cookie，避免失效 Cookie 污染公开帖解析。
 - **字体管理**：中文主字体与 Emoji 字体（可自动安装，也可指定本机字体路径），用于卡片渲染。
 - **任务清理**：插件重载时中断上一轮未完成的解析任务，并管理下载缓存与临时文件生命周期。
 
@@ -89,8 +102,8 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 | `xhs_settings` | 小红书：原图、大图转文件阈值、摘要模式 |
 | `weibo_settings` | 微博：媒体数量上限、原图、合并发送、Cookie |
 | `twitter_settings` | X：媒体数量上限、合并发送 |
-| `instagram_settings` | Instagram：第三方解析中转地址（可选项，见「Cookie 与代理」） |
-| `youtube_settings` | YouTube：最高分辨率、时长上限、Cookie、合并发送 |
+| `instagram_settings` | Instagram：免 Cookie 直连开关、第三方解析中转地址（可选项，见「Cookie 与代理」） |
+| `youtube_settings` | YouTube：最高分辨率、时长上限、Cookie、请求客户端、合并发送 |
 | `general_settings` | 通用：重试次数、表情回应、字体、最大视频体积、错误通知 |
 | `group_filter` | 群黑白名单 |
 
@@ -109,6 +122,8 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 | YouTube Cookie | WebUI `youtube_settings.cookies` 填写，自动写入 `data/plugin_data/social_parser/cookies/youtube_cookies.txt` |
 | 微博 Cookie | WebUI `weibo_settings.cookies` 填写，自动写入 `data/plugin_data/social_parser/cookies/weibo_cookies.txt` |
 | 其它 yt-dlp 平台 Cookie | 手动放置到插件目录 `cookies/<平台>/cookies.txt`（`x` / `instagram` / `tiktok`） |
+| Pixiv Cookie | 手动放置到插件目录 `cookies/pixiv/cookies.txt`（解析年龄限制 / 私密作品时需要） |
+| ArtStation Cookie | 手动放置到插件目录 `cookies/artstation/cookies.txt`（解析年龄限制 / 私密作品时需要） |
 
 Cookie 解析优先级（微博 / X / YouTube / Instagram / TikTok）：
 
@@ -116,13 +131,12 @@ Cookie 解析优先级（微博 / X / YouTube / Instagram / TikTok）：
 2. 若未配置或文件缺失，回退到插件目录 `cookies/<平台>/cookies.txt`。
 
 - 微博在没有配置 Cookie 时会先尝试生成访客 Cookie 解析公开内容。
-- **Instagram 必须先有登录态**：官方通道对匿名请求一律返回 `login_required`，未配置 Cookie 时
-  只能解析出「Cookies 缺失」类的失败结果。两个可选方案：
-  1. 在 `instagram_settings.mirror_url` 中填写第三方解析 / 中转服务地址
-     （`{url}` 为帖子链接占位符，`{code}` 为帖子短码，未含占位符时会自动以 `?url=` 追加），
-     插件会在尝试 Cookie 之前优先走它，返回的 JSON / HTML 中会自动提取文案与媒体直链；
-  2. 手动放置 `cookies/instagram/cookies.txt`。注意：用主账号登录态高频解析容易触发风控封号，
-     若要用此方案建议使用一次性小号。
+- **Instagram 解析顺序**：默认先用 `instagram_settings.use_ytdlp`（开启时）以 yt-dlp
+  无登录态直连抓取公开内容；抓不到时再依次尝试 `instagram_settings.mirror_url`
+  第三方中转（`{url}` 为帖子链接占位符、`{code}` 为帖子短码，未含占位符时会自动以 `?url=` 追加）
+  与官方 Cookie。官方通道对匿名请求一律返回 `login_required`，因此私有内容仍需登录态：
+  手动放置 `cookies/instagram/cookies.txt`。用主账号登录态高频解析容易触发风控封号，
+  若要用此方案建议使用一次性小号。
 - 插件目录下的 `cookies/` 已在 `.gitignore` 中排除，**请勿把个人 Cookie 提交到仓库**。
 - 代理示例：`http://127.0.0.1:7896`。
 
@@ -140,7 +154,7 @@ social_parser/
 │   ├── bilibili/           # B站解析与卡片渲染
 │   ├── douyin/             # 抖音解析（含图集、签名、访客 API）
 │   ├── xiaohongshu/        # 小红书解析与卡片渲染
-│   ├── social/             # yt-dlp 链路（微博 / X / YouTube / Instagram / TikTok）
+│   ├── social/             # yt-dlp 链路 + Pixiv / ArtStation 官方接口解析
 │   ├── weibo/  twitter/  youtube/   # 提取器与 handler（快照、正则等复用）
 │   └── common/             # 路径、字体、卡片渲染器、文件生命周期等公共模块
 └── tests/                  # 单元测试

@@ -1,5 +1,17 @@
 # 更新日志
 
+## 未发布
+
+- 修复 YouTube 解析失败：不再硬编码 `player_client: ["android"]`，改为跟随配置面板的
+  「请求客户端」（默认交给 yt-dlp 自动选择）；默认客户端遇到 `Requested format is not available`
+  或 403 时自动回退 `tv_embedded`，并保留原来的分轨合并重试。
+- 新增 Pixiv（P 站）作品解析：支持 `/artworks/<id>`、`/i/<id>`、`pixiv.me` 短链，
+  可解析多图插画 / 漫画并发送原图；うごイラ（动图）会下载帧包并用 FFmpeg 合成为 MP4 发送。
+  公开作品匿名可用；年龄限制 / 私密作品可在 `cookies/pixiv/cookies.txt` 放置登录 Cookie。
+- 新增 ArtStation 作品解析：支持 `/artwork/<id>` 与 `/projects/<id>`，走官方 `projects/<id>.json` 接口（需完整浏览器请求头绕过 Cloudflare），发送作品图片；作品内嵌的 YouTube / Vimeo 视频会交给 yt-dlp 下载，图片与视频会一并发送。限制级 / 私密作品可在 `cookies/artstation/cookies.txt` 放置登录 Cookie。
+- 图片下载为 `i.pximg.net` 补上必需的 `Referer: https://www.pixiv.net/`，否则原图返回 403。
+- 修复 Pixiv 图片发送超时（NapCat `sendMsg` retcode 1200）：Pixiv 原图常为数 MB，`Image` 组件会被 aiocqhttp 转成 base64 再经 WebSocket 发给 NapCat，容易触发 QQNT 回调超时。现在 Pixiv 图片改用 `File` 组件直接发送本地原文件，不做任何压缩或降质。
+
 ## v4.0.3
 
 - 修复 X 图集把 `t.co` 短链当成图片下载、导致客户端发送失败的问题：

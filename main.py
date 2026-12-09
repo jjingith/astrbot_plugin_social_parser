@@ -261,6 +261,10 @@ class SocialMediaParser(
         self.ig_mirror_url = str(
             self._get_config_value("instagram_settings.mirror_url", "")
         ).strip()
+        # 是否启用 yt-dlp 免 Cookie 直连（作为 Instagram 解析第一优先入口）
+        self.ig_use_ytdlp = bool(
+            self._get_config_value("instagram_settings.use_ytdlp", True)
+        )
 
         # YouTube 配置
         _youtube_height = (
