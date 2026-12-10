@@ -71,7 +71,7 @@ class SocialYtdlpMixin:
         # 由 main.py 的 _refresh_config() 填充；此处给一个安全的默认值。
         self.ig_use_ytdlp = True
         logger.info(
-            f"[social_parser] v4.1.0 插件已加载 | FFmpeg 路径:"
+            f"[social_parser] v4.1.1 插件已加载 | FFmpeg 路径:"
             f" {self.ffmpeg_exe or '未找到'} | 代理: {self.proxy_url or '未启用'}"
             f" | IG-yt-dlp免Cookie: {self.ig_use_ytdlp}"
         )
@@ -645,33 +645,54 @@ class SocialYtdlpMixin:
                         and ins_data
                         and ins_data.get("video_url")
                     ):
-                        local_file_path = await asyncio.to_thread(
-                            self._download_direct_file,
-                            ins_data["video_url"],
-                            ".mp4",
-                            "https://www.instagram.com/",
-                            True,
-                        )
-                        # DASH 音画分离：yt-dlp 直链是纯视频流（acodec=none），
-                        # 必须把独立音频流合并进去，否则发出去的视频没有声音。
-                        ig_audio = ins_data.get("audio_url")
-                        if ig_audio:
-                            merged = await asyncio.to_thread(
-                                self._merge_video_with_audio_url,
-                                local_file_path,
-                                ig_audio,
+                        try:
+                            local_file_path = await asyncio.to_thread(
+                                self._download_direct_file,
+                                ins_data["video_url"],
+                                ".mp4",
+                                "https://www.instagram.com/",
+                                True,
                             )
-                            if merged:
-                                local_file_path = merged
-                                logger.info(
-                                    "[social_parser] Instagram 音轨已合并"
-                                    f" -> {os.path.basename(local_file_path)}"
+                        except Exception as direct_err:
+                            # CDN 直链多次重试仍失败时，回退到 yt-dlp 原生通道：
+                            # 它拿到的是同一帖子的新签名直链，可绕开已失效的旧 URL。
+                            logger.warning(
+                                "[social_parser] Instagram 视频直链下载失败，"
+                                f"改用 yt-dlp 原生通道: {direct_err}"
+                            )
+                            local_file_path, fallback_info = await asyncio.to_thread(
+                                self._download_video_manual_merge, url, cookie_path
+                            )
+                            download_info = {
+                                "title": (
+                                    fallback_info.get("title") or text_content or ""
+                                )[:30],
+                                "uploader": fallback_info.get("uploader") or uploader,
+                                "duration": fallback_info.get("duration") or 0,
+                                "width": fallback_info.get("width"),
+                                "height": fallback_info.get("height"),
+                            }
+                        else:
+                            # DASH 音画分离：yt-dlp 直链是纯视频流（acodec=none），
+                            # 必须把独立音频流合并进去，否则发出去的视频没有声音。
+                            ig_audio = ins_data.get("audio_url")
+                            if ig_audio:
+                                merged = await asyncio.to_thread(
+                                    self._merge_video_with_audio_url,
+                                    local_file_path,
+                                    ig_audio,
                                 )
-                        download_info = {
-                            "title": text_content[:30],
-                            "uploader": uploader,
-                            "duration": 0,
-                        }
+                                if merged:
+                                    local_file_path = merged
+                                    logger.info(
+                                        "[social_parser] Instagram 音轨已合并"
+                                        f" -> {os.path.basename(local_file_path)}"
+                                    )
+                            download_info = {
+                                "title": text_content[:30],
+                                "uploader": uploader,
+                                "duration": 0,
+                            }
                     elif platform == "pixiv" and pixiv_data and pixiv_data.get("ugoira"):
                         local_file_path = await asyncio.to_thread(
                             self._sp_download_pixiv_ugoira,
@@ -1804,8 +1825,13 @@ class SocialYtdlpMixin:
         suffix: str = ".mp4",
         referer: str = "https://weibo.com/",
         use_proxy: bool = False,
+        max_retries: int = 3,
     ) -> str:
-        """直接下载直链文件（微博 / 抖音 / X / Instagram 视频）"""
+        """直接下载直链文件（微博 / 抖音 / X / Instagram 视频）。
+
+        CDN 直链偶发 SSL EOF / 连接重置（Instagram fbcdn 尤其常见），
+        这里对网络类异常做退避重试，避免一次抖动就整条解析失败。
+        """
         ts = int(time.time())
         temp_dir = tempfile.gettempdir()
         out_path = os.path.join(temp_dir, f"direct_{ts}{suffix}")
@@ -1820,25 +1846,53 @@ class SocialYtdlpMixin:
             else None
         )
 
-        resp = requests.get(
-            url,
-            headers=headers,
-            proxies=proxies,
-            timeout=60,
-            verify=False,
-            stream=True,
-        )
-        resp.raise_for_status()
+        last_error = None
+        for attempt in range(max_retries):
+            try:
+                resp = requests.get(
+                    url,
+                    headers=headers,
+                    proxies=proxies,
+                    timeout=60,
+                    verify=False,
+                    stream=True,
+                )
+                resp.raise_for_status()
 
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
+                with open(out_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
 
-        if not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
-            raise Exception("直链视频下载失败或文件体积异常")
-
-        return out_path
+                if not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
+                    raise Exception("直链视频下载失败或文件体积异常")
+                return out_path
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                OSError,
+            ) as e:
+                last_error = e
+                if os.path.exists(out_path):
+                    try:
+                        os.remove(out_path)
+                    except OSError:
+                        pass
+                if attempt < max_retries - 1:
+                    logger.warning(
+                        f"[social_parser] 直链下载网络异常"
+                        f" (尝试 {attempt + 1}/{max_retries}): {str(e)[:160]}"
+                    )
+                    time.sleep(2 * (attempt + 1))
+                    continue
+            except Exception:
+                if os.path.exists(out_path):
+                    try:
+                        os.remove(out_path)
+                    except OSError:
+                        pass
+                raise
+        raise last_error
 
     def _sp_download_x_video(self, url: str) -> str:
         """X（Twitter）视频直链下载。
