@@ -12,7 +12,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 import requests
 import urllib3
@@ -71,7 +71,7 @@ class SocialYtdlpMixin:
         # 由 main.py 的 _refresh_config() 填充；此处给一个安全的默认值。
         self.ig_use_ytdlp = True
         logger.info(
-            f"[social_parser] v4.1.1 插件已加载 | FFmpeg 路径:"
+            f"[social_parser] v4.1.2 插件已加载 | FFmpeg 路径:"
             f" {self.ffmpeg_exe or '未找到'} | 代理: {self.proxy_url or '未启用'}"
             f" | IG-yt-dlp免Cookie: {self.ig_use_ytdlp}"
         )
@@ -196,7 +196,13 @@ class SocialYtdlpMixin:
                 return
 
             cookie_path = None
-            if platform:
+            if platform == "instagram":
+                # 用户明确要求 Instagram 一律不使用登录 Cookie（曾因此触发风控）。
+                # 这里直接置空：后续 yt-dlp 免 Cookie、第三方中转、网页兜底
+                # 均不会读取 cookies/instagram/cookies.txt。
+                cookie_path = ""
+                logger.info("[social_parser] Instagram 按用户要求不使用 Cookie")
+            elif platform:
                 cookie_path = self._sp_resolve_cookie_path(platform)
                 cookie_status = self._sp_check_cookie_status(cookie_path)
                 if cookie_status["exists"]:
@@ -328,6 +334,7 @@ class SocialYtdlpMixin:
                                 )
             elif platform == "instagram":
                 self._ins_cookie_dead = False
+                self._ins_audience_restricted = False
                 if not info:
                     ins_data = None
                     # ① 第一优先：yt-dlp 免 Cookie 直连（公开内容常可成功）。
@@ -344,6 +351,13 @@ class SocialYtdlpMixin:
                                 f"[social_parser] yt-dlp Instagram 免 Cookie 失败，"
                                 f"继续回退: {_e}"
                             )
+                    if getattr(self, "_ins_audience_restricted", False):
+                        raise Exception(
+                            "该 Instagram 内容仅限特定受众可见"
+                            "（年龄 / 地区 / 粉丝限制），当前匿名通道无权访问。"
+                            "请在插件「Instagram 设置」中配置第三方解析中转地址，"
+                            "或让发布者公开该内容后重试"
+                        )
                     # ② 第三方中转（支持多个，逗号/换行分隔，逐个尝试）
                     if not ins_data:
                         mirror_list = [
@@ -441,20 +455,11 @@ class SocialYtdlpMixin:
             else:
                 hint = ""
                 if platform == "instagram":
-                    if getattr(self, "_ins_cookie_dead", False):
-                        hint = (
-                            "。Instagram 登录 Cookie 已被 Instagram 服务端注销"
-                            "（官方接口返回 login_required / logout_reason），并非网络问题。"
-                            "请重新在浏览器登录 Instagram 后重新导出 cookies.txt 覆盖"
-                            " 插件 cookies/instagram/ 目录，或在插件「Instagram 设置」中"
-                            "填写第三方解析中转地址"
-                        )
-                    else:
-                        hint = (
-                            "。Instagram 官方通道对匿名请求一律返回 login_required，"
-                            "可在插件配置「Instagram 设置」中填写第三方解析中转地址，"
-                            "或改用登录态 Cookie 解析"
-                        )
+                    hint = (
+                        "。Instagram 按用户要求不使用登录 Cookie；公开内容由 yt-dlp "
+                        "匿名通道解析，失败时请在插件「Instagram 设置」中填写"
+                        "第三方解析中转地址；受限内容需发布者公开后才能解析"
+                    )
                 if platform == "pixiv":
                     hint = (
                         "。Pixiv 作品可能已删除、设为私密或受年龄限制；"
@@ -2369,7 +2374,19 @@ class SocialYtdlpMixin:
                 info = ydl.extract_info(url, download=False)
         except Exception as e:
             err = str(e).lower()
+            # Instagram 会用这段文案拒绝受限内容（年龄 / 地区 / 粉丝门槛）。
+            # 此时页面里根本没有视频数据，继续走网页兜底只会抓到站点资源图。
             if (
+                "available to everyone" in err
+                or "certain audiences" in err
+                or "audience restriction" in err
+            ):
+                self._ins_audience_restricted = True
+                logger.warning(
+                    "[social_parser] Instagram 内容受受众限制，当前账号无权访问: "
+                    + str(e)[:160]
+                )
+            elif (
                 "login required" in err
                 or "not logged in" in err
                 or "401" in err
@@ -2645,10 +2662,9 @@ class SocialYtdlpMixin:
         )
         official_cookies = self._load_cookies_to_dict(cookie_path)
         if not official_cookies:
-            logger.error(
-                "[social_parser] Instagram 未加载到登录态 Cookie，且未配置第三方"
-                "中转地址；官方通道对匿名请求一律返回 login_required"
-                f"（检查路径: {cookie_path}）"
+            logger.info(
+                "[social_parser] Instagram 按用户要求不使用登录 Cookie，"
+                "且未配置第三方中转地址，跳过官方通道"
             )
             return None
         csrftoken = official_cookies.get("csrftoken", "")
@@ -2788,6 +2804,20 @@ class SocialYtdlpMixin:
             raw_cdns = re.findall(r'(https://[^"\s\\>]+?cdninstagram\.com/[^"\s\\>]+)', html)
             for img in raw_cdns:
                 img_clean = img.replace("\\u0026", "&").replace("\\/", "/")
+                parsed = urlparse(img_clean)
+                host = (parsed.hostname or "").lower()
+                path = parsed.path.lower()
+                # static.cdninstagram.com/rsrc.php 是站点自身的 CSS/JS/图标，
+                # 不是作品媒体。受限内容页面只含这类资源，早年会被误当图集发送。
+                if host.startswith("static.") or "/rsrc.php/" in path:
+                    continue
+                is_media_path = (
+                    "/v/" in path
+                    or "/vp/" in path
+                    or path.endswith((".jpg", ".jpeg", ".png", ".webp", ".mp4"))
+                )
+                if not is_media_path:
+                    continue
                 if any(x in img_clean.lower() for x in ["profile", "avatar", "logo", "150x150", "/theme/", "100x100"]):
                     continue
                 if img_clean not in images:

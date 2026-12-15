@@ -1,5 +1,18 @@
 # 更新日志
 
+## v4.1.2
+
+- 修复受限 Instagram 内容被误解析为一堆站点图标的问题：
+  - yt-dlp 返回 `This content isn't available to everyone / can't be seen by certain audiences` 时，
+    识别为「受众限制」，直接给出明确提示并停止解析，不再回退到网页抓取。
+  - 网页兜底的 CDN URL 过滤排除 `static.cdninstagram.com/rsrc.php`（站点 CSS/JS/图标），
+    只保留 `/v/`、`/vp/` 或图片 / 视频扩展名的真实媒体链接。
+  - 实测受限 Reel：yt-dlp 正确置位、网页兜底返回空；正常公开 Reel 的 yt-dlp 解析不受影响。
+- **恢复 Instagram 强制免 Cookie 约束**：按用户明确要求，Instagram 链路不再读取任何登录 Cookie
+  （`cookie_path` 强制置空，跳过 Cookie 状态检查，提示文案与配置说明同步更正）；
+  `cookies/instagram/cookies.txt` 恢复为 `cookies.txt.disabled`。受限内容只能通过
+  第三方中转或发布者公开后解析。
+
 ## v4.1.1
 
 - 修复 Instagram 视频偶发下载失败：fbcdn 直链会间歇性出现 SSL EOF / 连接重置，原先

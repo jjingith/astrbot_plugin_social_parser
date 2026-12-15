@@ -64,8 +64,9 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
   yt-dlp 下载；图片与视频会一并发送。
 - **YouTube 客户端自动回退**：不再硬编码 `android`，默认由 yt-dlp 自动选择客户端；
   遇到 `Requested format is not available` / 403 时自动改用 `tv_embedded` 重试。
-- **Instagram 免 Cookie 直连**：默认优先用 yt-dlp 无登录态抓取公开内容，失败后再回退
-  第三方中转与官方 Cookie，避免失效 Cookie 污染公开帖解析。
+- **Instagram 强制免 Cookie**：按用户要求，Instagram 解析**不会读取任何登录 Cookie**。
+  公开内容由 yt-dlp 无登录态抓取，失败后回退第三方解析中转；受限内容需发布者公开后
+  才能解析。
 - **字体管理**：中文主字体与 Emoji 字体（可自动安装，也可指定本机字体路径），用于卡片渲染。
 - **任务清理**：插件重载时中断上一轮未完成的解析任务，并管理下载缓存与临时文件生命周期。
 
@@ -121,22 +122,22 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 | B站 Cookie | WebUI `bili_settings.cookies` 填写，自动写入 `data/plugin_data/social_parser/cookies/bili_cookies.txt` |
 | YouTube Cookie | WebUI `youtube_settings.cookies` 填写，自动写入 `data/plugin_data/social_parser/cookies/youtube_cookies.txt` |
 | 微博 Cookie | WebUI `weibo_settings.cookies` 填写，自动写入 `data/plugin_data/social_parser/cookies/weibo_cookies.txt` |
-| 其它 yt-dlp 平台 Cookie | 手动放置到插件目录 `cookies/<平台>/cookies.txt`（`x` / `instagram` / `tiktok`） |
+| 其它 yt-dlp 平台 Cookie | 手动放置到插件目录 `cookies/<平台>/cookies.txt`（`x` / `tiktok`）；**Instagram 不使用 Cookie** |
 | Pixiv Cookie | 手动放置到插件目录 `cookies/pixiv/cookies.txt`（解析年龄限制 / 私密作品时需要） |
 | ArtStation Cookie | 手动放置到插件目录 `cookies/artstation/cookies.txt`（解析年龄限制 / 私密作品时需要） |
 
-Cookie 解析优先级（微博 / X / YouTube / Instagram / TikTok）：
+Cookie 解析优先级（微博 / X / YouTube / TikTok；Instagram 除外）：
 
 1. 优先使用 WebUI 配置写入数据目录的 Cookie 文件（如上表 YouTube、微博两项）；
 2. 若未配置或文件缺失，回退到插件目录 `cookies/<平台>/cookies.txt`。
 
 - 微博在没有配置 Cookie 时会先尝试生成访客 Cookie 解析公开内容。
-- **Instagram 解析顺序**：默认先用 `instagram_settings.use_ytdlp`（开启时）以 yt-dlp
-  无登录态直连抓取公开内容；抓不到时再依次尝试 `instagram_settings.mirror_url`
-  第三方中转（`{url}` 为帖子链接占位符、`{code}` 为帖子短码，未含占位符时会自动以 `?url=` 追加）
-  与官方 Cookie。官方通道对匿名请求一律返回 `login_required`，因此私有内容仍需登录态：
-  手动放置 `cookies/instagram/cookies.txt`。用主账号登录态高频解析容易触发风控封号，
-  若要用此方案建议使用一次性小号。
+- **Instagram 强制免 Cookie**：按用户要求，Instagram 链路不会读取
+  `cookies/instagram/cookies.txt`（该文件已改名为 `cookies.txt.disabled`）。
+  解析顺序为：① `instagram_settings.use_ytdlp`（开启时）以 yt-dlp 无登录态抓取公开内容；
+  ② `instagram_settings.mirror_url` 第三方中转（`{url}` 为帖子链接占位符、`{code}` 为帖子短码，
+  未含占位符时会自动以 `?url=` 追加）。受限内容（年龄 / 地区 / 粉丝门槛）匿名通道无权访问，
+  只能通过第三方中转或让发布者公开后解析。
 - 插件目录下的 `cookies/` 已在 `.gitignore` 中排除，**请勿把个人 Cookie 提交到仓库**。
 - 代理示例：`http://127.0.0.1:7896`。
 
