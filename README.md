@@ -2,7 +2,7 @@
 
 # astrbot_plugin_social_parser
 
-_✨ B站 · 抖音 · 小红书 · 微博 · X · YouTube · Instagram · TikTok · Pixiv · ArtStation 链接解析 ✨_
+_✨ B站 · 抖音 · 小红书 · 微博 · X · YouTube · Instagram · TikTok · Pixiv · ArtStation · 禁漫天堂 链接解析 ✨_
 
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
@@ -29,6 +29,7 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 | TikTok | ✅ | ❌ | ❌ | 链接 |
 | Pixiv（P 站） | ✅（うごイラ转 MP4） | ✅（原图） | ❌ | 链接、短链 `pixiv.me` |
 | ArtStation | ✅（内嵌 YouTube / Vimeo） | ✅ | ❌ | 链接 |
+| 禁漫天堂（JMComic） | ❌ | ✅（PDF / ZIP / 图片 / 文件） | ❌ | 链接（`/album/<id>`、`/photo/<id>`）、禁漫车牌（`JM1498616`） |
 
 - 「图集」：一次发送多张图片，数量上限由各平台 `max_media` 配置控制。
 - 「音频」：**全平台不支持独立音频输出**——音频只作为视频的音轨，合流为 MP4 后随视频一起发送。
@@ -42,6 +43,7 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 | X / YouTube / Instagram / TikTok | yt-dlp | 需可访问对应站点；YouTube 请求客户端跟随配置，失效时自动回退 `tv_embedded` |
 | Pixiv | 官方 Ajax 接口 | `/ajax/illust/<id>` 系列；动图走帧包 + FFmpeg 合成 MP4 |
 | ArtStation | 官方 JSON 接口 | `projects/<id>.json`；需完整浏览器请求头绕过 Cloudflare |
+| 禁漫天堂 | `jmcomic` 库 | 默认 `api` 客户端、失败自动回退 `html` 客户端；支持 `18comic.vip` / `jmcomic-zzz.org` / `comic18j-*.com` 等域名；域名全部失效时自动从发布页 `jmcomicvv.site` 拉取最新域名重试 |
 
 > 海外平台统一走 `proxy_url` 配置的代理（留空则直连）；TikTok 图文帖未做专门适配，当前按视频处理。
 
@@ -49,6 +51,7 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 
 - **链接监听**：识别文本消息中的链接，也识别 B站 / 抖音 / 小红书 / 微博 / X 分享卡片（JSON 卡片）里的链接。
 - **摘要与合并转发**：摘要可选「文字摘要」或「渲染卡片」；可设置合并转发是否显示为发送者。
+  所有发送文案（含正文与卡片文字）一律清洗掉链接，不附带原帖地址。
 - **表情回应**：识别到链接后先点一个表情提示「开始处理」，表情 ID 与策略可配置。
 - **群过滤**：黑白名单模式，私聊不受影响。
 - **错误通知**：静默 / 脱敏 / 报错 三档。
@@ -62,6 +65,15 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
   **本地文件**形式发送（不压缩、不降质）。
 - **ArtStation 解析**：解析作品图片，并从内嵌播放器中提取 YouTube / Vimeo 链接交给
   yt-dlp 下载；图片与视频会一并发送。
+- **禁漫天堂解析**：识别 `18comic.vip` / `jmcomic-zzz.org` / `comic18j-*.com` 等域名的
+  `/album/<id>`（本子）与 `/photo/<id>`（章节）链接，也支持直接发禁漫车牌（如 `JM1498616`，
+  大小写 / `JM 1498616` / `禁漫车：JM1498616` 均可）；域名全部不可用时会自动从禁漫发布页
+  `https://jmcomicvv.site/` 拉取最新主站域名（缓存到 `cache/jmcomic/domains.json`，24 小时有效）
+  并重试一次。默认解析第 1 章并把漫画页合并为 PDF，直接给 PDF 设置打开密码（AES-256，不再外套 ZIP）
+  （降低 QQ 直接扫描 PDF 导致封号的风险），密码默认为车牌（如 `JM1498616`），打开文件时需输入该密码，
+  摘要文本会附带「密码：JM1498616」；也可配置为 ZIP / 逐张图片 / 逐张文件，或用 `pdf_password` 自定义/关闭密码；
+  支持页数上限截断、多章本子章节数限制、失败单页跳过与
+  下载完成后自动清理缓存。`jmcomic` / `pyzipper` / `pypdf` 依赖会由 `requirements.txt` 自动安装；接口访问会走 `proxy_url` 代理。
 - **YouTube 客户端自动回退**：不再硬编码 `android`，默认由 yt-dlp 自动选择客户端；
   遇到 `Requested format is not available` / 403 时自动改用 `tv_embedded` 重试。
 - **Instagram 强制免 Cookie**：按用户要求，Instagram 解析**不会读取任何登录 Cookie**。
@@ -105,6 +117,7 @@ AstrBot 链接解析插件：自动识别聊天中的视频 / 图文链接，下
 | `twitter_settings` | X：媒体数量上限、合并发送 |
 | `instagram_settings` | Instagram：免 Cookie 直连开关、第三方解析中转地址（可选项，见「Cookie 与代理」） |
 | `youtube_settings` | YouTube：最高分辨率、时长上限、Cookie、请求客户端、合并发送 |
+| `jm_settings` | 禁漫天堂：发送方式（PDF / ZIP / 图片 / 文件）、PDF 打开密码（留空默认为车牌）、最多页数、最多章节数、客户端类型、域名、Cookie、下载并发、是否保留缓存 |
 | `general_settings` | 通用：重试次数、表情回应、字体、最大视频体积、错误通知 |
 | `group_filter` | 群黑白名单 |
 

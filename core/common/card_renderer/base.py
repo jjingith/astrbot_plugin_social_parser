@@ -16,6 +16,7 @@ from .components import (
     draw_stat_badges,
     fit_image,
 )
+from ..text_utils import strip_links
 from .themes import CardTheme
 from .utils import (
     draw_text_with_fallback,
@@ -132,12 +133,18 @@ class UniversalCardRenderer:
         """
         content_width = self.CARD_WIDTH - self.PADDING * 2
 
-        # 文本换行
+        # 文本换行（卡片文案一律不含链接）
         title_lines = wrap_text(
-            data.title or "", self.title_font, content_width, self.title_emoji_font
+            strip_links(data.title or ""),
+            self.title_font,
+            content_width,
+            self.title_emoji_font,
         )
         text_lines = wrap_text(
-            data.text or "", self.text_font, content_width, self.text_emoji_font
+            strip_links(data.text or ""),
+            self.text_font,
+            content_width,
+            self.text_emoji_font,
         )
 
         # 准备图片

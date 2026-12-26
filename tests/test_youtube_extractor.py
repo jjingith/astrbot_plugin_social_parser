@@ -11,9 +11,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
+for candidate in Path(__file__).resolve().parents:
+    if (candidate / "data" / "plugins").exists():
+        root_path = str(candidate)
+        if root_path not in sys.path:
+            sys.path.insert(0, root_path)
+        break
 
-from youtube import (
+from data.plugins.social_parser.core.youtube import (
     YoutubeDownloadError,
     YoutubeExtractor,
     YoutubeParseError,
@@ -113,7 +118,7 @@ class TestYoutubeExtractor(unittest.TestCase):
     def test_download_uses_limit_and_returns_media_file(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch(
-                "youtube.extractor._get_yt_dlp_class", return_value=FakeYoutubeDL
+                "data.plugins.social_parser.core.youtube.extractor._get_yt_dlp_class", return_value=FakeYoutubeDL
             ):
                 result, output = asyncio.run(
                     YoutubeExtractor().download(
@@ -161,7 +166,7 @@ class TestYoutubeExtractor(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with patch(
-                "youtube.extractor._get_yt_dlp_class", return_value=FailedYoutubeDL
+                "data.plugins.social_parser.core.youtube.extractor._get_yt_dlp_class", return_value=FailedYoutubeDL
             ):
                 with self.assertRaises(YoutubeDownloadError):
                     asyncio.run(
@@ -199,7 +204,7 @@ class TestYoutubeExtractor(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with patch(
-                "youtube.extractor._get_yt_dlp_class", return_value=SlowYoutubeDL
+                "data.plugins.social_parser.core.youtube.extractor._get_yt_dlp_class", return_value=SlowYoutubeDL
             ):
                 asyncio.run(cancel_download(directory))
             self.assertEqual(list(Path(directory).iterdir()), [])

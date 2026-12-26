@@ -32,6 +32,8 @@ from .core.common.font_manager import (
 )
 from .core.douyin import DOUYIN_MESSAGE_PATTERN, DouyinExtractor
 from .core.douyin.handler import DouyinMixin
+from .core.jmcomic import JM_MESSAGE_PATTERN, JmcomicExtractor
+from .core.jmcomic.handler import JmcomicMixin
 from .core.social import SocialYtdlpMixin
 from .core.twitter import TWITTER_MESSAGE_PATTERN, TwitterExtractor
 from .core.weibo import WEIBO_MESSAGE_PATTERN, WeiboExtractor
@@ -56,13 +58,14 @@ SUMMARY_MODE_CARD = "渲染卡片"
 @register(
     "astrbot_plugin_social_parser",
     "jjingith",
-    "解析 & 下载 B站/抖音/小红书/微博/X/YouTube/Instagram/TikTok",
+    "解析 & 下载 B站/抖音/小红书/微博/X/YouTube/Instagram/TikTok/禁漫天堂",
     "4.0.3",
 )
 class SocialMediaParser(
     BilibiliMixin,
     DouyinMixin,
     XiaohongshuMixin,
+    JmcomicMixin,
     SocialYtdlpMixin,
     Star,
 ):
@@ -81,6 +84,7 @@ class SocialMediaParser(
         self.weibo_extractor = WeiboExtractor()
         self.xhs_extractor = XiaohongshuExtractor()
         self.twitter_extractor = TwitterExtractor()
+        self.jm_extractor = JmcomicExtractor()
         self.font_auto_install_enabled = False
         self.youtube_extractor = YoutubeExtractor()
         self.custom_primary_font_path: str | None = None
@@ -398,6 +402,49 @@ class SocialMediaParser(
         ).strip()
         self.error_notify_mode = _mode if _mode in ("静默", "脱敏", "报错") else "静默"
 
+        # 禁漫天堂配置
+        self.jm_enabled = "禁漫天堂" in enable_platforms
+        self.jm_send_mode = str(
+            self._get_config_value("jm_settings.send_mode", "PDF")
+        ).strip()
+        if self.jm_send_mode not in ("PDF", "ZIP", "图片", "文件"):
+            self.jm_send_mode = "PDF"
+        self.jm_max_media = max(
+            1, int(self._get_config_value("jm_settings.max_media", 60))
+        )
+        self.jm_max_chapters = max(
+            1, int(self._get_config_value("jm_settings.max_chapters", 1))
+        )
+        self.jm_client_type = str(
+            self._get_config_value("jm_settings.client_type", "api")
+        ).strip().lower()
+        if self.jm_client_type not in ("api", "html"):
+            self.jm_client_type = "api"
+        self.jm_domain = str(
+            self._get_config_value("jm_settings.domain", "") or ""
+        ).strip()
+        self.jm_cookies = str(
+            self._get_config_value("jm_settings.cookies", "") or ""
+        ).strip()
+        self.jm_concurrency = max(
+            1,
+            min(8, int(self._get_config_value("jm_settings.concurrency", 3))),
+        )
+        self.jm_keep_files = bool(
+            self._get_config_value("jm_settings.keep_files", False)
+        )
+        self.jm_pdf_password = str(
+            self._get_config_value("jm_settings.pdf_password", "") or ""
+        ).strip()
+        self.jm_extractor.configure(
+            proxy_url=self.proxy_url,
+            client_type=self.jm_client_type,
+            domain=self.jm_domain,
+            cookies=self.jm_cookies,
+            retry_times=self.retry_count,
+            concurrency=self.jm_concurrency,
+        )
+
         # 群过滤配置(黑/白名单)
         _gf_mode = str(self._get_config_value("group_filter.mode", "黑名单")).strip()
         self.group_filter_mode = (
@@ -425,7 +472,7 @@ class SocialMediaParser(
         # 构建启用平台列表
         enabled_list = [
             p
-            for p in ["B站", "抖音", "小红书", "微博", "X", "YouTube"]
+            for p in ["B站", "抖音", "小红书", "微博", "X", "YouTube", "禁漫天堂"]
             if p in enable_platforms
         ]
         duration_label = (
@@ -481,6 +528,17 @@ class SocialMediaParser(
             self.group_filter_mode,
             len(self.group_filter_list),
         )
+        if self.jm_enabled:
+            logger.info(
+                "📚 禁漫天堂配置: 发送=%s, 最多=%d页, 章节=%d, 接口=%s, 并发=%d, 代理=%s, PDF密码=%s",
+                self.jm_send_mode,
+                self.jm_max_media,
+                self.jm_max_chapters,
+                self.jm_client_type,
+                self.jm_concurrency,
+                self.proxy_url or "直连",
+                self.jm_pdf_password or "车牌",
+            )
         self.xhs_renderer = XiaohongshuCardRenderer(self.default_primary_font)
 
     # endregion
@@ -567,9 +625,11 @@ class SocialMediaParser(
                         "handle_douyin",
                         "handle_bili_video",
                         "handle_social_links",
+                        "handle_jmcomic",
                         "_process_xhs",
                         "_process_douyin",
                         "_process_bili_video",
+                        "_process_jmcomic",
                     )
                 ):
                     candidates.add(task)
@@ -1115,6 +1175,16 @@ class SocialMediaParser(
             return
         self._register_parse_task("xhs", event)
         async for result in XiaohongshuMixin.handle_xhs(self, event):
+            yield result
+
+    @filter.regex(JM_MESSAGE_PATTERN, priority=10)
+    async def handle_jmcomic(self, event: AstrMessageEvent):
+        if self._has_json_component(event):
+            return
+        if not self._is_group_allowed(event):
+            return
+        self._register_parse_task("jmcomic", event)
+        async for result in JmcomicMixin.handle_jmcomic(self, event):
             yield result
 
     @filter.regex(r".*")

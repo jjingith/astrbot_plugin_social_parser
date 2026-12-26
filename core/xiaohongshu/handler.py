@@ -17,6 +17,7 @@ from ..common import (
     get_xhs_card_path,
     get_xhs_image_path,
     get_xhs_video_path,
+    strip_links,
 )
 from ..common.file_lifecycle import save_image_file
 from . import (
@@ -616,12 +617,7 @@ class XiaohongshuMixin:
                 f"正文：{XiaohongshuMixin._clean_xhs_summary_text(result.text)}"
             )
         lines.append(f"媒体：{'视频' if is_video else f'图片 {image_count} 张'}")
-        summary_link = display_link or result.source_url
-        if summary_link:
-            lines.append(
-                f"链接：{XiaohongshuMixin._clean_xhs_display_link(summary_link)}"
-            )
-        return "\n".join(lines)
+        return strip_links("\n".join(lines))
 
     async def _render_xhs_card(
         self,

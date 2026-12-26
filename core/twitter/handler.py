@@ -18,7 +18,12 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.api.message_components import Image, Node, Nodes, Plain, Video
 
-from ..common import SizeLimitExceeded, get_twitter_image_path, get_twitter_video_path
+from ..common import (
+    SizeLimitExceeded,
+    get_twitter_image_path,
+    get_twitter_video_path,
+    strip_links,
+)
 from . import (
     TWITTER_DOWNLOAD_HEADERS,
     TwitterParseError,
@@ -92,9 +97,7 @@ class TwitterMixin:
                 text = text[:1197] + "..."
             lines.append(text)
 
-        if result.source_url:
-            lines.append(f"链接: {result.source_url}")
-        return "\n".join(line for line in lines if line)
+        return strip_links("\n".join(line for line in lines if line))
 
     async def _process_twitter(
         self, event: AstrMessageEvent, target_link: str, is_from_card: bool = False

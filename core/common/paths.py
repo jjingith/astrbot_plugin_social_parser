@@ -154,5 +154,10 @@ def get_youtube_video_path() -> Path:
     return _ensure_dir(get_youtube_cache() / "videos")
 
 
+# Jmcomic 路径
+def get_jmcomic_cache_path() -> Path:
+    return _ensure_dir(get_cache_path() / "jmcomic")
+
+
 # endregion
 # endregion

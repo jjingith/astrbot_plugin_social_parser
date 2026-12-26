@@ -13,6 +13,7 @@ from ..common import (
     get_douyin_card_path,
     get_douyin_image_path,
     get_douyin_video_path,
+    strip_links,
 )
 from ..common.file_lifecycle import save_image_file
 from . import (
@@ -201,10 +202,7 @@ class DouyinMixin:
         else:
             media_label = "视频"
         lines.append(f"媒体：{media_label}")
-        summary_link = display_link or result.source_url
-        if summary_link:
-            lines.append(f"链接：{summary_link}")
-        return "\n".join(lines)
+        return strip_links("\n".join(lines))
 
     async def _render_douyin_card(
         self,

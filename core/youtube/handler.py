@@ -11,7 +11,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.api.message_components import Node, Nodes, Plain, Video
 
-from ..common import SizeLimitExceeded, get_youtube_video_path
+from ..common import SizeLimitExceeded, get_youtube_video_path, strip_links
 from . import (
     YoutubeDownloadError,
     YoutubeParseError,
@@ -30,8 +30,7 @@ class YoutubeMixin:
         if result.duration:
             minutes, seconds = divmod(result.duration, 60)
             lines.append(f"时长: {minutes}:{seconds:02d}")
-        lines.append(f"链接: {result.source_url}")
-        return "\n".join(lines)
+        return strip_links("\n".join(lines))
 
     async def _download_youtube_video(
         self, url: str, request_id: str, player_client: str

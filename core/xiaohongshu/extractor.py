@@ -24,8 +24,8 @@ XHS_MESSAGE_PATTERN = (
 
 # User-Agent
 _XHS_DESKTOP_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/55.0.2883.87 UBrowser/6.2.4098.3 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 _XHS_MOBILE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) "
@@ -45,20 +45,30 @@ _COMMON_HEADERS = {
 # headers (用于短链接重定向)
 XHS_HEADERS = {
     "User-Agent": _XHS_MOBILE_UA,
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
     "origin": "https://www.xiaohongshu.com",
+    "referer": "https://www.xiaohongshu.com/",
     "x-requested-with": "XMLHttpRequest",
     "sec-fetch-site": "same-origin",
     "sec-fetch-mode": "cors",
     "sec-fetch-dest": "empty",
 }
 
-# explore 页面 headers
+# explore 页面 headers（完整浏览器导航头，降低触发风控验证的概率）
 _EXPLORE_HEADERS = {
     "User-Agent": _XHS_DESKTOP_UA,
     "accept": (
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
         "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
     ),
+    "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "referer": "https://www.xiaohongshu.com/",
+    "sec-fetch-site": "same-origin",
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-dest": "document",
+    "sec-fetch-user": "?1",
+    "upgrade-insecure-requests": "1",
 }
 
 
@@ -136,54 +146,63 @@ class XiaohongshuExtractor:
         if not url.startswith("http"):
             url = "https://" + url
 
-        # 短链接需要先获取重定向目标
-        if _SHORT_RE.search(url):
-            url = await self._get_redirect_url(url)
-            logger.debug("XHS short url resolved: %s", url)
+        # 整个解析流程复用同一个 ClientSession：短链重定向、explore、discovery
+        # 共享服务端下发的访客 Cookie，避免每次都像全新的可疑会话而触发验证码。
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            # 短链接需要先获取重定向目标
+            if _SHORT_RE.search(url):
+                url = await self._get_redirect_url(url, session)
+                logger.debug("XHS short url resolved: %s", url)
 
-        # 提取 note_id
-        match = _NOTE_ID_RE.search(url)
-        if not match:
-            raise XiaohongshuParseError(f"无法从URL提取笔记ID: {url}")
-        note_id = match.group("id")
-        logger.debug("XHS note id: %s", note_id)
+            # 提取 note_id
+            match = _NOTE_ID_RE.search(url)
+            if not match:
+                raise XiaohongshuParseError(f"无法从URL提取笔记ID: {url}")
+            note_id = match.group("id")
+            logger.debug("XHS note id: %s", note_id)
 
-        # 构建 explore URL（比 discovery/item 更稳定）
-        # 保留原始查询参数
-        query_string = ""
-        if "?" in url:
-            query_string = "?" + url.split("?", 1)[1]
-        explore_url = f"https://www.xiaohongshu.com/explore/{note_id}{query_string}"
+            # 构建 explore URL（比 discovery/item 更稳定）
+            # 保留原始查询参数
+            query_string = ""
+            if "?" in url:
+                query_string = "?" + url.split("?", 1)[1]
+            explore_url = f"https://www.xiaohongshu.com/explore/{note_id}{query_string}"
 
-        # 尝试 explore 页面解析
-        try:
-            return await self._parse_explore(explore_url, note_id)
-        except XiaohongshuParseError:
-            logger.debug("XHS explore parse failed, trying discovery")
+            # 尝试 explore 页面解析
+            explore_error: Exception | None = None
+            try:
+                return await self._parse_explore(explore_url, note_id, session)
+            except XiaohongshuParseError as exc:
+                explore_error = exc
+                logger.debug("XHS explore parse failed (%s), trying discovery", exc)
 
-        # 回退到 discovery 解析
-        if "/discovery/item/" in url:
-            return await self._parse_discovery(url)
+            # 回退到 discovery 解析
+            if "/discovery/item/" in url:
+                return await self._parse_discovery(url, session)
 
-        raise XiaohongshuParseError("无法解析小红书内容")
+            if explore_error is not None:
+                raise explore_error
+            raise XiaohongshuParseError("无法解析小红书内容")
 
-    async def _get_redirect_url(self, url: str) -> str:
+    async def _get_redirect_url(
+        self, url: str, session: aiohttp.ClientSession | None = None
+    ) -> str:
         """获取短链接重定向目标（单次重定向）"""
+        owns_session = session is None
+        if session is None:
+            session = aiohttp.ClientSession(timeout=self.timeout)
         try:
-            async with aiohttp.ClientSession(
-                timeout=self.timeout, cookies=None
-            ) as session:
-                async with session.get(
-                    url, headers=XHS_HEADERS, allow_redirects=False
-                ) as resp:
-                    if resp.status in (429,) or resp.status >= 500:
-                        raise XiaohongshuRetryableError(
-                            f"短链接请求临时失败: {resp.status}"
-                        )
-                    if resp.status >= 400:
-                        raise XiaohongshuParseError(f"短链接请求失败: {resp.status}")
-                    location = resp.headers.get("Location", url)
-                    return location
+            async with session.get(
+                url, headers=XHS_HEADERS, allow_redirects=False
+            ) as resp:
+                if resp.status in (429,) or resp.status >= 500:
+                    raise XiaohongshuRetryableError(
+                        f"短链接请求临时失败: {resp.status}"
+                    )
+                if resp.status >= 400:
+                    raise XiaohongshuParseError(f"短链接请求失败: {resp.status}")
+                location = resp.headers.get("Location", url)
+                return location
         except asyncio.TimeoutError as e:
             timeout_sec = getattr(self.timeout, "total", None)
             timeout_label = (
@@ -194,24 +213,77 @@ class XiaohongshuExtractor:
             raise XiaohongshuRetryableError(f"短链接跳转超时 ({timeout_label})") from e
         except aiohttp.ClientError as e:
             raise XiaohongshuRetryableError(f"短链接请求网络异常: {e}") from e
+        finally:
+            if owns_session:
+                await session.close()
 
-    async def _parse_explore(self, url: str, note_id: str) -> XiaohongshuResult:
+    @staticmethod
+    def _xhs_is_antibot_url(url: str) -> bool:
+        """判断最终 URL 是否被重定向到小红书登录 / 风控验证页。"""
+        low = (url or "").lower()
+        return any(
+            token in low
+            for token in (
+                "/website-login",
+                "/web-login",
+                "/captcha",
+                "verifytype=",
+                "verifyuuid=",
+            )
+        )
+
+    @staticmethod
+    def _xhs_is_antibot_html(html: str) -> bool:
+        """判断响应 HTML 是否为反爬验证 / 登录拦截页。"""
+        if not html:
+            return False
+        if "window.__INITIAL_STATE__" in html:
+            return False
+        low = html.lower()
+        return any(
+            token in low
+            for token in (
+                "website-login",
+                "web-login",
+                "captcha",
+                "verifytype",
+                "verifyuuid",
+                "安全验证",
+                "滑块验证",
+            )
+        )
+
+    def _raise_if_antibot(self, final_url: str, html: str) -> None:
+        if self._xhs_is_antibot_url(final_url) or self._xhs_is_antibot_html(html):
+            raise XiaohongshuRetryableError(
+                "小红书触发风控验证（非内容删除），请稍后重试或降低解析频率"
+            )
+
+    async def _parse_explore(
+        self,
+        url: str,
+        note_id: str,
+        session: aiohttp.ClientSession | None = None,
+    ) -> XiaohongshuResult:
         """解析 explore 页面"""
+        owns_session = session is None
+        if session is None:
+            session = aiohttp.ClientSession(timeout=self.timeout)
         try:
-            async with aiohttp.ClientSession(
-                timeout=self.timeout, cookies=None
-            ) as session:
-                async with session.get(url, headers=_EXPLORE_HEADERS) as resp:
-                    logger.debug(
-                        "XHS explore url: %s, status: %s", resp.url, resp.status
+            async with session.get(
+                url, headers=_EXPLORE_HEADERS, allow_redirects=True
+            ) as resp:
+                logger.debug(
+                    "XHS explore url: %s, status: %s", resp.url, resp.status
+                )
+                if resp.status in (429,) or resp.status >= 500:
+                    raise XiaohongshuRetryableError(
+                        f"explore 页面临时失败: {resp.status}"
                     )
-                    if resp.status in (429,) or resp.status >= 500:
-                        raise XiaohongshuRetryableError(
-                            f"explore 页面临时失败: {resp.status}"
-                        )
-                    if resp.status != 200:
-                        raise XiaohongshuParseError(f"页面请求失败: {resp.status}")
-                    html = await resp.text()
+                if resp.status != 200:
+                    raise XiaohongshuParseError(f"页面请求失败: {resp.status}")
+                final_url = str(resp.url)
+                html = await resp.text()
         except asyncio.TimeoutError as e:
             timeout_sec = getattr(self.timeout, "total", None)
             timeout_label = (
@@ -224,7 +296,11 @@ class XiaohongshuExtractor:
             ) from e
         except aiohttp.ClientError as e:
             raise XiaohongshuRetryableError(f"explore 页面网络异常: {e}") from e
+        finally:
+            if owns_session:
+                await session.close()
 
+        self._raise_if_antibot(final_url, html)
         json_obj = self._extract_initial_state(html)
 
         # 路径: ["note"]["noteDetailMap"][note_id]["note"]
@@ -239,25 +315,28 @@ class XiaohongshuExtractor:
 
         return self._build_result_from_note(note_data, url)
 
-    async def _parse_discovery(self, url: str) -> XiaohongshuResult:
+    async def _parse_discovery(
+        self, url: str, session: aiohttp.ClientSession | None = None
+    ) -> XiaohongshuResult:
         """解析 discovery 页面"""
+        owns_session = session is None
+        if session is None:
+            session = aiohttp.ClientSession(timeout=self.timeout)
         try:
-            async with aiohttp.ClientSession(
-                timeout=self.timeout, cookies=None
-            ) as session:
-                async with session.get(
-                    url, headers=XHS_HEADERS, allow_redirects=True
-                ) as resp:
-                    logger.debug(
-                        "XHS discovery url: %s, status: %s", resp.url, resp.status
+            async with session.get(
+                url, headers=_EXPLORE_HEADERS, allow_redirects=True
+            ) as resp:
+                logger.debug(
+                    "XHS discovery url: %s, status: %s", resp.url, resp.status
+                )
+                if resp.status in (429,) or resp.status >= 500:
+                    raise XiaohongshuRetryableError(
+                        f"discovery 页面临时失败: {resp.status}"
                     )
-                    if resp.status in (429,) or resp.status >= 500:
-                        raise XiaohongshuRetryableError(
-                            f"discovery 页面临时失败: {resp.status}"
-                        )
-                    if resp.status != 200:
-                        raise XiaohongshuParseError(f"页面请求失败: {resp.status}")
-                    html = await resp.text()
+                if resp.status != 200:
+                    raise XiaohongshuParseError(f"页面请求失败: {resp.status}")
+                final_url = str(resp.url)
+                html = await resp.text()
         except asyncio.TimeoutError as e:
             timeout_sec = getattr(self.timeout, "total", None)
             timeout_label = (
@@ -270,7 +349,11 @@ class XiaohongshuExtractor:
             ) from e
         except aiohttp.ClientError as e:
             raise XiaohongshuRetryableError(f"discovery 页面网络异常: {e}") from e
+        finally:
+            if owns_session:
+                await session.close()
 
+        self._raise_if_antibot(final_url, html)
         json_obj = self._extract_initial_state(html)
 
         note_data_wrapper = json_obj.get("noteData")
@@ -284,17 +367,196 @@ class XiaohongshuExtractor:
 
         return self._build_result_from_note(note_data, url, preload_data)
 
+    @staticmethod
+    def _extract_balanced_json(text: str) -> str | None:
+        """从 text 起始处按括号配对截取第一个完整 JSON 对象 / 数组。
+
+        不能直接用 ``(.*?)</script>``：页面数据里若出现提前的闭合标签或换行，
+        会在中途截断，表现为 json.loads 在末尾报 Expecting value。
+        """
+        depth = 0
+        start: int | None = None
+        in_string = False
+        escaped = False
+        for index, ch in enumerate(text):
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch in "{[":
+                if depth == 0:
+                    start = index
+                depth += 1
+            elif ch in "}]":
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and start is not None:
+                        return text[start : index + 1]
+        return None
+
+    @staticmethod
+    def _sanitize_js_literals(text: str) -> str:
+        """把 JSON 字符串外部出现的 JS 字面量替换为合法 JSON 值。
+
+        只替换字符串外部的独立 token，避免误改正文内容里的 "undefined" 文本。
+        """
+        out: list[str] = []
+        i = 0
+        length = len(text)
+        in_string = False
+        escaped = False
+
+        def find_matching_paren(start: int) -> int:
+            depth = 0
+            inner_string = False
+            inner_escaped = False
+            for index in range(start, length):
+                ch = text[index]
+                if inner_string:
+                    if inner_escaped:
+                        inner_escaped = False
+                    elif ch == "\\":
+                        inner_escaped = True
+                    elif ch == '"':
+                        inner_string = False
+                    continue
+                if ch == '"':
+                    inner_string = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return index
+            return -1
+
+        replacements = {
+            "undefined": "null",
+            "void 0": "null",
+            "NaN": "null",
+            "Infinity": "null",
+        }
+        while i < length:
+            ch = text[i]
+            if in_string:
+                out.append(ch)
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                i += 1
+                continue
+            if ch == '"':
+                in_string = True
+                out.append(ch)
+                i += 1
+                continue
+            if text.startswith("new", i) and (
+                i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_$")
+            ):
+                wrapper = re.match(r"new\s+(Set|Map)\s*\(", text[i:])
+                if wrapper:
+                    kind = wrapper.group(1)
+                    open_index = i + wrapper.end() - 1
+                    close_index = find_matching_paren(open_index)
+                    if close_index != -1:
+                        inner = text[open_index + 1 : close_index].strip()
+                        sanitized_inner = XiaohongshuExtractor._sanitize_js_literals(
+                            inner
+                        )
+                        if kind == "Set":
+                            if not sanitized_inner:
+                                out.append("[]")
+                            elif sanitized_inner.startswith("["):
+                                out.append(sanitized_inner)
+                            else:
+                                out.append("[" + sanitized_inner + "]")
+                        else:
+                            if sanitized_inner.startswith("{"):
+                                out.append(sanitized_inner)
+                            else:
+                                out.append("{}")
+                        i = close_index + 1
+                        continue
+            if ch == "-" and text.startswith("-Infinity", i):
+                end = i + len("-Infinity")
+                if end >= length or not (text[end].isalnum() or text[end] in "_$"):
+                    out.append("null")
+                    i = end
+                    continue
+            matched = False
+            for token, replacement in replacements.items():
+                if not text.startswith(token, i):
+                    continue
+                end = i + len(token)
+                before_ok = i == 0 or not (
+                    text[i - 1].isalnum() or text[i - 1] in "_$"
+                )
+                after_ok = end >= length or not (
+                    text[end].isalnum() or text[end] in "_$"
+                )
+                if before_ok and after_ok:
+                    out.append(replacement)
+                    i = end
+                    matched = True
+                    break
+            if matched:
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
     def _extract_initial_state(self, html: str) -> dict[str, Any]:
         """从HTML中提取 __INITIAL_STATE__ JSON"""
-        pattern = r"window\.__INITIAL_STATE__=(.*?)</script>"
-        match = re.search(pattern, html)
-        if not match:
-            raise XiaohongshuParseError("小红书分享链接失效或内容已删除")
+        anchor = re.search(r"window\.__INITIAL_STATE__\s*=\s*", html)
+        json_str = ""
+        if anchor:
+            json_str = self._extract_balanced_json(html[anchor.end() :]) or ""
 
-        json_str = match.group(1).replace("undefined", "null")
+        if not json_str:
+            # 兼容旧页面 / 结构略有差异的情况
+            legacy = re.search(
+                r"window\.__INITIAL_STATE__\s*=\s*(.*?)</script>",
+                html,
+                flags=re.DOTALL,
+            )
+            if legacy:
+                json_str = legacy.group(1).strip().rstrip(";").strip()
+
+        if not json_str:
+            if self._xhs_is_antibot_html(html):
+                raise XiaohongshuRetryableError(
+                    "小红书触发风控验证（非内容删除），请稍后重试或降低解析频率"
+                )
+            raise XiaohongshuParseError(
+                "未能获取小红书笔记数据（页面无 __INITIAL_STATE__，"
+                "可能为链接失效或页面结构变更）"
+            )
+
+        sanitized = self._sanitize_js_literals(json_str)
         try:
-            return json.loads(json_str)
-        except json.JSONDecodeError as e:
+            value, _end = json.JSONDecoder().raw_decode(sanitized)
+            if not isinstance(value, dict):
+                raise ValueError("INITIAL_STATE 不是 JSON 对象")
+            return value
+        except Exception as e:
+            pos = getattr(e, "pos", None)
+            snippet = ""
+            if isinstance(pos, int):
+                snippet = sanitized[max(0, pos - 80) : pos + 80]
+            logger.debug(
+                "XHS __INITIAL_STATE__ JSON 解析失败: %s, 片段: %r",
+                e,
+                snippet,
+            )
             raise XiaohongshuParseError(f"JSON解析失败: {e}") from e
 
     def _build_result_from_note(

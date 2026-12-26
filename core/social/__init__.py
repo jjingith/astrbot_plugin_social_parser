@@ -23,6 +23,7 @@ from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import File, Image, Video
 
 from ..common.media_flip import flip_media_vertical_sync
+from ..common.text_utils import strip_links
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -30,6 +31,37 @@ _PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 
 
 class SocialYtdlpMixin:
+    @staticmethod
+    def _sp_coerce_text(value: object) -> str:
+        """把各平台返回的正文统一为字符串。
+
+        fxtwitter 新版会把 tweet.text 置空、把正文放进 tweet.raw_text 对象：
+        ``{"text": "..."}``。若不归一化，后续 ``text[:30]`` 会抛
+        ``KeyError: slice(...)``，``text.strip()`` 会抛 ``AttributeError``。
+        """
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict):
+            for key in ("text", "raw_text", "full_text", "display_text", "content"):
+                inner = value.get(key)
+                if isinstance(inner, str) and inner.strip():
+                    return inner
+                if isinstance(inner, dict):
+                    nested = inner.get("text")
+                    if isinstance(nested, str) and nested.strip():
+                        return nested
+            return ""
+        if isinstance(value, (list, tuple)):
+            parts = [
+                part
+                for part in (SocialYtdlpMixin._sp_coerce_text(item) for item in value)
+                if part
+            ]
+            return "\n".join(parts)
+        return str(value)
+
     def _sp_setup(self) -> None:
         self.config = self.config or {}
         self.social_pattern = re.compile(
@@ -71,7 +103,7 @@ class SocialYtdlpMixin:
         # 由 main.py 的 _refresh_config() 填充；此处给一个安全的默认值。
         self.ig_use_ytdlp = True
         logger.info(
-            f"[social_parser] v4.1.2 插件已加载 | FFmpeg 路径:"
+            f"[social_parser] v4.2.3 插件已加载 | FFmpeg 路径:"
             f" {self.ffmpeg_exe or '未找到'} | 代理: {self.proxy_url or '未启用'}"
             f" | IG-yt-dlp免Cookie: {self.ig_use_ytdlp}"
         )
@@ -425,30 +457,28 @@ class SocialYtdlpMixin:
                     or tweet_data.get("user", {}).get("screen_name")
                     or "未知作者"
                 )
-                text_content = tweet_data.get("text") or ""
+                text_content = self._sp_coerce_text(tweet_data.get("text"))
                 title = ""
             elif platform == "instagram" and ins_data:
                 uploader = ins_data.get("uploader") or "未知作者"
-                text_content = ins_data.get("text") or ""
+                text_content = self._sp_coerce_text(ins_data.get("text"))
                 title = ""
             elif platform == "weibo" and weibo_data:
                 uploader = weibo_data.get("uploader") or "未知作者"
-                text_content = weibo_data.get("text") or ""
+                text_content = self._sp_coerce_text(weibo_data.get("text"))
                 title = ""
             elif platform == "pixiv" and pixiv_data:
                 uploader = pixiv_data.get("uploader") or "未知作者"
-                text_content = pixiv_data.get("text") or ""
-                title = pixiv_data.get("title") or ""
+                text_content = self._sp_coerce_text(pixiv_data.get("text"))
+                title = self._sp_coerce_text(pixiv_data.get("title"))
             elif platform == "artstation" and artstation_data:
                 uploader = artstation_data.get("uploader") or "未知作者"
-                text_content = artstation_data.get("text") or ""
-                title = artstation_data.get("title") or ""
+                text_content = self._sp_coerce_text(artstation_data.get("text"))
+                title = self._sp_coerce_text(artstation_data.get("title"))
             elif info:
-                title = info.get("title") or ""
-                description = info.get("description") or ""
-                text_content = (
-                    description.strip() if description else title.strip()
-                )
+                title = self._sp_coerce_text(info.get("title"))
+                description = self._sp_coerce_text(info.get("description"))
+                text_content = description.strip() if description else title.strip()
                 uploader = (
                     info.get("uploader") or info.get("channel") or "未知作者"
                 )
@@ -477,6 +507,11 @@ class SocialYtdlpMixin:
                     " 链接受网络限制或已被删除，所有节点均无法获取有效元数据"
                     f"{hint}"
                 )
+
+            # 文案一律不含链接：统一清洗作者、标题、正文，避免截断后残留半截链接
+            uploader = strip_links(uploader)
+            title = strip_links(title)
+            text_content = strip_links(text_content)
 
             # 4. 判断是否存在可下载的视频流
             has_video = False
@@ -789,7 +824,7 @@ class SocialYtdlpMixin:
                     has_video = False
                     local_file_path = None
                     download_info = {}
-                    video_failed_msg = str(e)[:150]
+                    video_failed_msg = strip_links(str(e)[:150])
                     if thumb_only:
                         # thumbnails 只是视频封面 / 作者头像，直接丢弃，
                         # 避免把头像当成图文内容发给用户。
@@ -893,7 +928,7 @@ class SocialYtdlpMixin:
             if cookie_warn_msg:
                 plain_text += f"\n提示: {cookie_warn_msg}"
 
-            yield event.plain_result(plain_text)
+            yield event.plain_result(strip_links(plain_text))
 
             if (
                 has_video
@@ -947,7 +982,7 @@ class SocialYtdlpMixin:
 
         except Exception as e:
             logger.error(f"[social_parser] 解析失败: {e}")
-            yield event.plain_result(f"解析失败: {str(e)[:150]}")
+            yield event.plain_result(f"解析失败: {strip_links(str(e)[:150])}")
 
         finally:
             if msg_id:
@@ -2046,12 +2081,12 @@ class SocialYtdlpMixin:
                 if not video_url and sub_video:
                     video_url = sub_video
 
-        main_text = raw.get("text") or ""
+        main_text = self._sp_coerce_text(raw.get("text") or raw.get("raw_text"))
         sub_text = ""
         for qkey in ("quoted_tweet", "retweeted_status", "quoted_status"):
             sub = raw.get(qkey)
             if isinstance(sub, dict):
-                st = sub.get("text") or ""
+                st = self._sp_coerce_text(sub.get("text"))
                 if st:
                     sub_user = (
                         ((sub.get("user") or {}).get("name"))
@@ -2143,7 +2178,9 @@ class SocialYtdlpMixin:
                     height = v.get("height")
             author = tweet.get("author") or {}
             uploader = author.get("name") or author.get("screen_name") or ""
-            text = tweet.get("text") or tweet.get("raw_text") or ""
+            text = self._sp_coerce_text(
+                tweet.get("text") or tweet.get("raw_text")
+            )
         else:
             # 旧 vxtwitter 结构：mediaURLs / media_extended
             media_urls = data.get("mediaURLs") or data.get("media_urls") or []
@@ -2176,7 +2213,7 @@ class SocialYtdlpMixin:
                 else:
                     photos.append({"url": m_url})
             uploader = data.get("user_name") or data.get("user_screen_name") or ""
-            text = data.get("text", "")
+            text = self._sp_coerce_text(data.get("text"))
 
         return {
             "user": {"name": uploader or "未知作者"},

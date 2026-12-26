@@ -433,7 +433,8 @@ class TestSummaryModeHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertIn("点赞：1.2万", first_component.text)
         self.assertIn("评论：34", first_component.text)
         self.assertIn("媒体：图片 1 张", first_component.text)
-        self.assertIn(f"链接：{original_link}", first_component.text)
+        self.assertNotIn("链接：", first_component.text)
+        self.assertNotIn("http", first_component.text)
         self.assertNotIn("https://www.douyin.com/note/123456789", first_component.text)
 
     async def test_process_douyin_cleans_media_when_send_fails(self):
@@ -555,10 +556,8 @@ class TestSummaryModeHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🍠 小红书", results[0][0].text)
         self.assertIn("正文：完整正文内容", results[0][0].text)
         self.assertIn("媒体：图片 1 张", results[0][0].text)
-        self.assertIn(
-            "链接：https://www.xiaohongshu.com/discovery/item/abc123",
-            results[0][0].text,
-        )
+        self.assertNotIn("链接：", results[0][0].text)
+        self.assertNotIn("http", results[0][0].text)
         self.assertNotIn("app_platform=android", results[0][0].text)
         self.assertNotIn("share_channel=qq", results[0][0].text)
         self.assertIsInstance(results[1][0], Image)
@@ -786,10 +785,8 @@ class TestSummaryModeHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertIn("分享：12", first_component.text)
         self.assertIn("评论：34", first_component.text)
         self.assertIn("画质：1080P", first_component.text)
-        self.assertIn(
-            "链接：https://www.bilibili.com/video/BV1xx411c7mD", first_component.text
-        )
-        self.assertNotIn("链接：https://b23.tv/", first_component.text)
+        self.assertNotIn("链接：", first_component.text)
+        self.assertNotIn("http", first_component.text)
 
 
 if __name__ == "__main__":

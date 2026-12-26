@@ -1,5 +1,66 @@
 # 更新日志
 
+## v4.2.3
+
+- 所有解析后的发送文案一律不含链接：
+  - 新增 `core/common/text_utils.py` 的 `strip_links()`，移除正文中的 `http(s)/ftp` URL、
+    带路径裸域名与 `www.` 域名，并清理残留空白，中文标点边界不会误吞正文。
+  - 移除 B站 / 抖音 / 小红书 / 微博 / X / YouTube / 禁漫天堂摘要里的「链接：」行，
+    并对摘要、卡片渲染文字（title/text）、各错误通知文案统一去链接。
+  - 主 social 管道对作者、标题、正文、失败原因与最终文案统一清洗。
+
+- 修复 X（Twitter）部分推文解析报错 `KeyError: slice(None, 30, None)` /
+  `'dict' object has no attribute 'strip'`：fxtwitter 新版返回中 `tweet.text` 可能为空，
+  正文放在 `tweet.raw_text` 对象里（`{"text": "..."}`）。新增 `_sp_coerce_text()` 统一把
+  字符串 / 对象 / 列表正文归一化为文本，并用于 X 两个解析节点及各平台正文赋值。
+
+- 修复小红书「未删除但提示分享链接失效或内容已删除」：
+  - 小红书风控拦截时会重定向到 `/website-login/captcha?...verifyType=...`，页面不含
+    `window.__INITIAL_STATE__`。旧逻辑把所有缺少该状态的情况都判为「已删除」。
+  - 现检测最终 URL / HTML 中的 captcha、website-login、verifyType 等验证页特征，
+    抛出可重试的「小红书触发风控验证（非内容删除）」而不是误报删除。
+  - 解析流程复用同一个 ClientSession 共享访客 Cookie，升级桌面 UA（Chrome 131）并补全
+    Accept-Language / Referer / Sec-Fetch 等浏览器请求头，降低触发验证码的概率。
+  - 修复 `window.__INITIAL_STATE__` JSON 解析失败（`Expecting value`）：改为按括号配对
+    截取完整对象，不再依赖 `(.*?)</script>` 截断；仅在字符串外部替换
+    `undefined` / `void 0` / `NaN` / `Infinity` 为 `null`，并将 `new Set([...])` /
+    `new Map(...)` 转为数组 / 对象，避免误改正文内容。
+- 禁漫天堂 PDF 改为**直接给 PDF 设置打开密码**（AES-256），不再在 PDF 外套加密 ZIP；
+  发送文件后缀回归 `.pdf`，打开时需输入密码查看内容。新增 `pypdf>=4.0.0` 依赖。
+
+## v4.2.2
+
+- 禁漫天堂 PDF 防封号加固：`PDF` 发送方式下，生成的 PDF 会再套一层 AES-256 加密 ZIP 压缩包后发送
+  （文件后缀为 `.zip`，内部为原 PDF），避免 QQ 直接扫描 PDF 内容触发封号。
+- 压缩包密码默认为车牌（如 `JM1498616`）；通过链接解析没有车牌时按本子编号自动生成 `JM<本子编号>`。
+  摘要文本同步新增「密码：JM1498616」一行，方便接收者直接复制解压。
+- `jm_settings` 新增 `pdf_password` 配置：留空=使用车牌；填写自定义文本=使用自定义密码；
+  填 `off` / `关闭` / `不加密` = 关闭加密，直接发送 PDF。`ZIP` / `图片` / `文件` 模式不受影响。
+- `requirements.txt` 新增 `pyzipper>=0.4.0` 依赖（用于生成加密 ZIP）。
+
+## v4.2.1
+
+- 禁漫天堂支持「车牌」触发解析：消息中出现 `JM1498616`（大小写、`JM 1498616`、`禁漫车：JM1498616`
+  等写法均可）会自动按 `album` 链接解析并发送，摘要中附加「车牌：JM1498616」；5~9 位数字限制
+  与前后边界校验避免误伤普通聊天内容。
+- 禁漫天堂域名自动更新：当所有候选域名都不可用（解析或下载全部失败）时，自动从禁漫发布页
+  `https://jmcomicvv.site/`（备用 `https://jmcomicgo.org/`）抓取最新主站域名列表，新域名优先
+  重试一次；成功拉取后缓存到 `cache/jmcomic/domains.json`（24 小时有效），并带 120 秒冷却
+  避免频繁请求发布页。`jm_settings.domain` 手动指定域名时仍以手动配置为准。
+- 禁漫天堂请求参数收紧：单个域名最多重试 1 次、单次请求 15 秒超时，避免死域名长时间重试拖慢
+  「自动拉取最新域名」的触发（实测全部内置域名失效时可 ~19 秒内完成刷新并重试成功）。
+
+## v4.2.0
+
+- 新增禁漫天堂（JMComic / 18comic）链接解析：自动识别 `/album/<id>` 与 `/photo/<id>` 链接
+  （支持 `18comic.vip`、`jmcomic-zzz.org`、`comic18j-*.com` 等域名，含无协议头链接）。
+- 解析使用 `jmcomic` 库：默认走 `api` 客户端，失败自动回退 `html` 客户端（或按 `jm_settings.client_type` 指定）；
+  支持自定义域名 / Cookie；复用插件 `proxy_url` 代理。
+- 支持 `jm_settings` 配置组：发送方式（`PDF` / `ZIP` / `图片` / `文件`，默认 PDF）、
+  最多下载页数、多章本子最多解析章节数、客户端类型、自定义域名、Cookie、下载并发数、是否保留缓存文件。
+- 支持图片乱序还原与下载失败单页跳过；发送完成后默认清理 `cache/jmcomic` 下的临时文件。
+- `requirements.txt` 新增 `jmcomic>=2.7.1` 依赖；`enable_platforms` 新增「禁漫天堂」选项。
+
 ## v4.1.2
 
 - 修复受限 Instagram 内容被误解析为一堆站点图标的问题：

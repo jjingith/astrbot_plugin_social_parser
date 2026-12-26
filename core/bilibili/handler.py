@@ -30,6 +30,7 @@ from ..common import (
     get_bilibili_card_path,
     get_bilibili_thumb_path,
     get_bilibili_video_path,
+    strip_links,
 )
 from ..common.card_renderer import (
     CardData,
@@ -952,9 +953,7 @@ class BilibiliMixin:
         if duration:
             lines.append(f"时长：{duration}")
         lines.append(f"画质：{quality}")
-        if source_url:
-            lines.append(f"链接：{source_url}")
-        return "\n".join(lines)
+        return strip_links("\n".join(lines))
 
     async def _render_bili_card(
         self,
@@ -1150,7 +1149,9 @@ class BilibiliMixin:
                     f"💬 评论: {comments}\n"
                     f"🎚️ 画质设置: {self.quality_label}"
                 )
-                nodes.nodes.append(Node(uin=sender_uin, content=[Plain(header_text)]))
+                nodes.nodes.append(
+                    Node(uin=sender_uin, content=[Plain(strip_links(header_text))])
+                )
 
                 for idx in page_indexes:
                     page_info = pages[idx] if idx < len(pages) else {}
@@ -1186,7 +1187,7 @@ class BilibiliMixin:
                             f"🎞️ 实际画质: {actual_quality}"
                         )
                         nodes.nodes.append(
-                            Node(uin=sender_uin, content=[Plain(page_text)])
+                            Node(uin=sender_uin, content=[Plain(strip_links(page_text))])
                         )
                         abs_video_path = str(video_path.resolve())
                         merge_video_component = (
@@ -1209,7 +1210,7 @@ class BilibiliMixin:
                     except Exception as exc:
                         logger.error("❌ 视频下载失败%s: %s", source_tag, str(exc))
                         if self.error_notify_mode == "报错":
-                            error_text = f"❌ 分P {idx + 1} 下载失败: {str(exc)}"
+                            error_text = strip_links(f"❌ 分P {idx + 1} 下载失败: {str(exc)}")
                             nodes.nodes.append(
                                 Node(uin=sender_uin, content=[Plain(error_text)])
                             )
@@ -1284,7 +1285,9 @@ class BilibiliMixin:
             except Exception as exc:
                 logger.error("❌ 视频下载失败%s: %s", source_tag, str(exc))
                 if self.error_notify_mode == "报错":
-                    event.set_result(event.plain_result(f"❌ 视频下载失败: {str(exc)}"))
+                    event.set_result(
+                        event.plain_result(strip_links(f"❌ 视频下载失败: {str(exc)}"))
+                    )
                 elif self.error_notify_mode == "脱敏":
                     event.set_result(event.plain_result("❌ 视频下载失败"))
                 return
@@ -1396,7 +1399,9 @@ class BilibiliMixin:
             except Exception as exc:
                 logger.error("❌ 视频发送失败%s: %s", source_tag, str(exc))
                 if self.error_notify_mode == "报错":
-                    event.set_result(event.plain_result(f"❌ 视频发送失败: {str(exc)}"))
+                    event.set_result(
+                        event.plain_result(strip_links(f"❌ 视频发送失败: {str(exc)}"))
+                    )
                 elif self.error_notify_mode == "脱敏":
                     event.set_result(event.plain_result("❌ 视频发送失败"))
         except asyncio.CancelledError:

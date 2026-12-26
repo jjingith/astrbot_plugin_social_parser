@@ -15,7 +15,8 @@
             "小红书",
             "微博",
             "X",
-            "YouTube"
+            "YouTube",
+            "禁漫天堂"
         ],
         "default": [
             "B站",
@@ -23,7 +24,8 @@
             "小红书",
             "微博",
             "X",
-            "YouTube"
+            "YouTube",
+            "禁漫天堂"
         ]
     },
     "bili_settings": {
@@ -319,6 +321,82 @@
                 "type": "bool",
                 "hint": "开启后同时下载多张图片，大幅提升图集解析速度；关闭则逐张串行下载。如遇下载异常可尝试关闭。",
                 "default": true
+            }
+        }
+    },
+    "jm_settings": {
+        "description": "禁漫天堂设置",
+        "type": "object",
+        "items": {
+            "send_mode": {
+                "description": "禁漫天堂发送方式",
+                "type": "string",
+                "hint": "PDF=合并为 PDF 文档发送（单文件，推荐）；ZIP=打包为 ZIP 压缩包发送；图片=逐张发送图片消息（页数多时较慢且可能触发风控）；文件=逐张发送原图文件。",
+                "default": "PDF",
+                "options": [
+                    "PDF",
+                    "ZIP",
+                    "图片",
+                    "文件"
+                ]
+            },
+            "pdf_password": {
+                "description": "禁漫天堂 PDF 打开密码",
+                "type": "string",
+                "hint": "PDF 发送方式下直接对 PDF 文件加密（AES-256），不再外套 ZIP；打开文件时需输入该密码才能查看内容，可降低 QQ 直接扫描 PDF 导致封号的风险。留空默认使用车牌作为密码（如 JM1498616）；填写自定义文本则用该文本作密码；填 off / 关闭 则不加密、直接发送 PDF。",
+                "default": ""
+            },
+            "max_media": {
+                "description": "禁漫天堂最多下载/发送页数",
+                "type": "int",
+                "hint": "单次解析最多处理的页数（多章本子按章节顺序累计），超出部分会截断并在摘要中提示。",
+                "default": 60,
+                "min": 1,
+                "max": 300
+            },
+            "max_chapters": {
+                "description": "禁漫天堂多章本子最多解析章节数",
+                "type": "int",
+                "hint": "从第 1 章开始最多解析的章节数；单章本子不受影响。",
+                "default": 1,
+                "min": 1,
+                "max": 50
+            },
+            "client_type": {
+                "description": "禁漫天堂客户端类型",
+                "type": "string",
+                "hint": "api=移动端接口（速度较快，推荐）；html=网页端。解析失败时会自动换另一种客户端重试。",
+                "default": "api",
+                "options": [
+                    "api",
+                    "html"
+                ]
+            },
+            "domain": {
+                "description": "禁漫天堂自定义域名（留空自动）",
+                "type": "string",
+                "hint": "可选。多个域名用逗号分隔（如 jmcomic-zzz.org）；留空时网页端自动按内置候选域名（jmcomic-zzz.org / 18comic.vip 等）尝试，全部不可用时会自动从禁漫发布页（jmcomicvv.site）拉取最新域名并重试，api 端自动获取最新 API 域名。",
+                "default": ""
+            },
+            "cookies": {
+                "description": "禁漫天堂 Cookie（可选）",
+                "type": "string",
+                "hint": "需要登录态时粘贴 Cookie 字符串（如 AVS、remember 等）；一般留空即可。",
+                "default": ""
+            },
+            "concurrency": {
+                "description": "禁漫天堂图片下载并发数",
+                "type": "int",
+                "hint": "同时下载的图片数量（1-8），过大可能被 CDN 限流，默认 3。",
+                "default": 3,
+                "min": 1,
+                "max": 8
+            },
+            "keep_files": {
+                "description": "禁漫天堂解析后保留缓存文件",
+                "type": "bool",
+                "hint": "默认关闭：发送完成后自动清理本次下载到 cache/jmcomic 的图片与打包文件。",
+                "default": false
             }
         }
     },

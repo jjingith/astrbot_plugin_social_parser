@@ -161,6 +161,8 @@ class TestFontInstall(unittest.TestCase):
         plugin.custom_primary_font_path = None
         plugin.custom_emoji_font_path = None
         plugin.xhs_renderer = object()
+        plugin.jm_extractor = Mock()
+        plugin.proxy_url = ""
         plugin.weibo_extractor = type(
             "WeiboExtractorStub",
             (),
@@ -206,6 +208,8 @@ class TestFontInstall(unittest.TestCase):
         plugin.custom_primary_font_path = None
         plugin.custom_emoji_font_path = None
         plugin.xhs_renderer = object()
+        plugin.jm_extractor = Mock()
+        plugin.proxy_url = ""
         plugin.weibo_extractor = type(
             "WeiboExtractorStub",
             (),
@@ -258,6 +262,8 @@ class TestFontInstall(unittest.TestCase):
         plugin.font_auto_install_enabled = False
         plugin.custom_primary_font_path = None
         plugin.custom_emoji_font_path = None
+        plugin.jm_extractor = Mock()
+        plugin.proxy_url = ""
         plugin.weibo_extractor = type(
             "WeiboExtractorStub",
             (),
